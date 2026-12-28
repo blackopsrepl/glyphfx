@@ -1172,9 +1172,12 @@ static void row_cache_ensure(Terminal *t, size_t width, size_t height) {
     t->grid_ready = false;
     t->lists_valid = false;
     t->want_lists = false;
-    // Build ownership once on the first frame. Otherwise dense color-only
-    // effects overflow every probe and never get a valid list to reuse.
-    t->grid_incremental = true;
+    // Walk first and let the probe decide: effects whose early frames pile
+    // many characters onto one cell pay more per replayed record (each one
+    // walks that cell's occupant list) than for the whole-grid walk, and
+    // starting incremental spends the first 32 frames replaying them
+    // (expand +3.4%, middleout +1.7%).
+    t->grid_incremental = false;
     t->walk_frames = 0;
     t->probing = false;
     t->cache_width = width;
