@@ -2,6 +2,25 @@
 
 All notable changes to glyphfx are documented here. This file is generated from conventional commits by csemver; do not edit by hand.
 
+## [0.8.0](https://github.com/blackopsrepl/glyphfx/compare/v0.7.0...v0.8.0) (2026-12-28)
+
+
+### Features
+
+* **windows:** build and run the native CLI with Zig CC ([12ac863](https://github.com/blackopsrepl/glyphfx/commit/12ac863518f49498a78ffc120dd0de42cdada51d))
+
+
+### Bug Fixes
+
+* **windows:** make win32.h compile off Windows ([b92e1c5](https://github.com/blackopsrepl/glyphfx/commit/b92e1c56adf5cb29e4d4da1e87277dda414db806))
+
+
+### Performance
+
+* **engine:** reuse motion paths, visual ownership and frame data ([f85a104](https://github.com/blackopsrepl/glyphfx/commit/f85a1042c87329578f654d934c1742d5afd9b1d5))
+* **engine:** start the renderer in walk mode again ([840ed3c](https://github.com/blackopsrepl/glyphfx/commit/840ed3cbc3bd8179de145ca7f1c07d4d972724cf))
+
+
 ## [0.7.0](https://github.com/blackopsrepl/glyphfx/compare/v0.6.0...v0.7.0) (2026-11-26)
 
 
