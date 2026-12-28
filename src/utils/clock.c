@@ -5,9 +5,14 @@
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #endif
+#if defined(_WIN32)
+#include "utils/win32.h"
+#endif
 
 static double monotonic_seconds(void) {
-#if defined(CLOCK_MONOTONIC)
+#if defined(_WIN32)
+    return win32_monotonic_seconds();
+#elif defined(CLOCK_MONOTONIC)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
@@ -19,9 +24,13 @@ static double monotonic_seconds(void) {
 }
 
 static double wall_seconds(void) {
+#if defined(_WIN32)
+    return win32_wall_seconds();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
 }
 
 Clock clock_real(void) {

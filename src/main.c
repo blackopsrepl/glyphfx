@@ -5,7 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include "utils/win32.h"
+#else
 #include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 
 #include "cli.h"
@@ -16,6 +22,14 @@
 #include "utils/rng.h"
 #include "utils/signals.h"
 #include "utils/utf8.h"
+
+static bool stream_is_console(FILE *f) {
+#ifdef _WIN32
+    return win32_is_console(f);
+#else
+    return isatty(f == stdout ? STDOUT_FILENO : STDIN_FILENO) != 0;
+#endif
+}
 
 static char *read_all(FILE *f, size_t *out_len) {
     size_t cap = 4096;
@@ -190,14 +204,23 @@ static CliStyle help_style(const CliConfig *cfg, int *cols, int *rows) {
     CliStyle style = {false, 0};
     *cols = 0;
     *rows = 0;
-    if (!isatty(STDOUT_FILENO)) {
+    if (!stream_is_console(stdout)) {
         return style;
     }
+#if defined(_WIN32)
+    int64_t wc = 0;
+    int64_t wr = 0;
+    if (win32_console_size(stdout, &wc, &wr)) {
+        *cols = (int)wc;
+        *rows = (int)wr;
+    }
+#else
     struct winsize ws;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0) {
         *cols = ws.ws_col;
         *rows = ws.ws_row;
     }
+#endif
     style.width = *cols > 0 ? (*cols < 100 ? *cols : 100) : 80;
     const char *no_color = getenv("NO_COLOR");
     const char *term = getenv("TERM");
@@ -255,8 +278,31 @@ static int print_help(const CliConfig *cfg, bool effect_help) {
     return 0;
 }
 
+#if defined(_WIN32)
+static void *g_vt_token;
+static void restore_vt_on_exit(void) {
+    win32_restore_vt(g_vt_token, stdout);
+}
+#endif
+
+#ifdef _WIN32
+static int run_cli(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     restore_sigpipe();
+#if defined(_WIN32)
+    // Binary stdio so CRLF translation and Ctrl-Z never touch dumps or
+    // frames. Effect output is ANSI already; enable VT when stdout is a
+    // real console and restore the mode on the way out. die_from_sigterm
+    // uses _Exit, which skips atexit, but that path only runs while the
+    // console itself is being torn down.
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+    g_vt_token = win32_enable_vt(stdout);
+    atexit(restore_vt_on_exit);
+#endif
 
     CliConfig cfg;
     int rc = cli_parse(argc, argv, &cfg);
@@ -279,7 +325,7 @@ int main(int argc, char **argv) {
     }
     // Run at a terminal with nothing to animate: say how to use it. A pipe,
     // even an empty one, keeps ttfx's "NO INPUT." below.
-    if (!cfg.input_file && !cfg.m0_dump && !cfg.parity_dump && isatty(STDIN_FILENO)) {
+    if (!cfg.input_file && !cfg.m0_dump && !cfg.parity_dump && stream_is_console(stdin)) {
         bool effect_help = cfg.effect_entry && !cfg.random_effect;
         int help_rc = print_help(&cfg, effect_help);
         if (cfg.effect_entry && cfg.effect_config) {
@@ -292,7 +338,11 @@ int main(int argc, char **argv) {
     char *input = NULL;
     size_t input_len = 0;
     if (cfg.input_file) {
+#ifdef _WIN32
+        FILE *f = win32_open_input(cfg.input_file);
+#else
         FILE *f = fopen(cfg.input_file, "rb");
+#endif
         if (!f) {
             printf("Error reading input file: %s\n", strerror(errno));
             return 1;
@@ -303,7 +353,7 @@ int main(int argc, char **argv) {
             printf("Error reading input file: out of memory\n");
             return 1;
         }
-    } else if (isatty(STDIN_FILENO)) {
+    } else if (stream_is_console(stdin)) {
         input = calloc(1, 1);
         input_len = 0;
     } else {
@@ -408,7 +458,7 @@ int main(int argc, char **argv) {
 
     const EffectEntry *entry = (const EffectEntry *)cfg.effect_entry;
 
-    bool tty_output = !cfg.parity_dump && isatty(STDOUT_FILENO) != 0;
+    bool tty_output = !cfg.parity_dump && stream_is_console(stdout) != 0;
     if (!cfg.parity_dump) {
         install_sigint_handler();
     }
@@ -437,3 +487,19 @@ int main(int argc, char **argv) {
     }
     return exit_code;
 }
+#ifdef _WIN32
+// The narrow CRT startup has already lost characters outside the ANSI page.
+int wmain(int argc, wchar_t **wide) {
+    char **argv = calloc((size_t)argc + 1, sizeof(*argv));
+    if (!argv) return 1;
+    int i = 0;
+    for (; i < argc; ++i) {
+        argv[i] = win32_utf8(wide[i]);
+        if (!argv[i]) break;
+    }
+    int rc = i == argc ? run_cli(argc, argv) : 1;
+    while (i) free(argv[--i]);
+    free(argv);
+    return rc;
+}
+#endif

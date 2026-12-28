@@ -1,5 +1,9 @@
 #include "engine/ctx.h"
 
+#if defined(_WIN32)
+#include "utils/win32.h"
+#endif
+
 #include <stdbool.h>
 #include <math.h>
 #include <limits.h>
@@ -650,7 +654,11 @@ static void motion_prepare_word(EngineCtx *ctx, size_t word, uint64_t slots) {
 #ifdef GLYPHFX_MOTION_AVX2
     unsigned lanes[4];
     unsigned count = 0;
+#if defined(_WIN32)
+    bool vector = win32_have_avx2();
+#else
     bool vector = __builtin_cpu_supports("avx2") != 0;
+#endif
 #endif
     while (slots) {
         unsigned lane = (unsigned)__builtin_ctzll(slots);

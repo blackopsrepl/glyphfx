@@ -1,7 +1,9 @@
 // Static effect registry (name -> option table + constructor), replacing
 // upstream's dynamic discovery. Each effect file defines a strong
-// <name>_entry; the registry declares them weak so a partial build links and
-// can be exercised effect by effect.
+// <name>_entry; the registry declares them weak on ELF so a partial build
+// links and can be exercised effect by effect. COFF has no ELF-style weak
+// override (lld-link binds undefined weaks to null instead of taking the
+// strong definition), so Windows links with strong declarations.
 #ifndef GLYPHFX_REGISTRY_H
 #define GLYPHFX_REGISTRY_H
 
@@ -21,7 +23,7 @@ typedef struct {
     Effect *(*make)(const void *cfg);
 } EffectEntry;
 
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #define GLYPHFX_WEAK __attribute__((weak))
 #else
 #define GLYPHFX_WEAK

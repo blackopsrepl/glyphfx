@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include "utils/win32.h"
+#endif
+
 Rng rng_seeded(uint64_t seed) {
     uint64_t sm = seed;
     Rng rng;
@@ -19,6 +23,12 @@ Rng rng_seeded(uint64_t seed) {
 
 Rng rng_from_entropy(void) {
     uint8_t buf[8];
+#if defined(_WIN32)
+    if (!win32_random_bytes(buf)) {
+        fputs("glyphfx: failed to read entropy\n", stderr);
+        abort();
+    }
+#else
     FILE *f = fopen("/dev/urandom", "rb");
     if (!f || fread(buf, 1, sizeof(buf), f) != sizeof(buf)) {
         if (f) {
@@ -28,6 +38,7 @@ Rng rng_from_entropy(void) {
         abort();
     }
     fclose(f);
+#endif
     uint64_t seed = 0;
     for (int i = 0; i < 8; i++) {
         seed |= (uint64_t)buf[i] << (8 * i);

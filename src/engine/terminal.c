@@ -5,7 +5,11 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "utils/win32.h"
+#else
 #include <sys/uio.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -37,9 +41,13 @@ void terminal_config_default(TerminalConfig *config) {
 }
 
 static double monotonic_seconds(void) {
+#if defined(_WIN32)
+    return win32_monotonic_seconds();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
 }
 
 // --- coordinate map -------------------------------------------------------
@@ -294,6 +302,10 @@ void terminal_get_dimensions(int64_t *width, int64_t *height) {
             queried = true;
             break;
         }
+    }
+#elif defined(_WIN32)
+    if (win32_console_size(stdout, &qw, &qh)) {
+        queried = true;
     }
 #endif
     if (queried) {
@@ -1317,14 +1329,34 @@ const char *terminal_get_formatted_output_string(Terminal *t) {
     return sb->data ? sb->data : "";
 }
 
-// Emit the rendered rows with one writev (cursor prefix plus one iovec per
-// row), so the frame is never assembled into a single string. rows already
-// carry their joining newline.
+// Emit the rendered rows to the output stream: cursor prefix plus one row
+// per segment, so the frame is never assembled into a single string. rows
+// already carry their joining newline.
 int terminal_emit_frame(Terminal *t, FILE *out) {
     size_t height = t->visible_top > 0 ? (size_t)t->visible_top : 0;
     if (height == 0) {
         return 0;
     }
+    if (fflush(out) != 0) {
+        return -1;
+    }
+    const char *prefix = t->move_cursor_to_top ? t->move_cursor_to_top : "";
+#if defined(_WIN32)
+    // No writev here: assemble into the reused output buffer (already used
+    // by the string path) and issue one raw write. The buffer is ours, so
+    // the caller never sees a partial frame.
+    StrBuf *sb = &t->output_buffer;
+    sb_clear(sb);
+    size_t prefix_len = strlen(prefix);
+    sb_reserve(sb, prefix_len);
+    sb_append(sb, prefix, prefix_len);
+    for (size_t row = height; row-- > 0;) {
+        sb_append(sb, t->row_bytes[row], t->row_lens[row]);
+    }
+    if (win32_write_all(out, sb->data, sb->len) != 0) {
+        return -1;
+    }
+#else
     size_t need = height + 1;
     if (t->frame_iov_cap < need) {
         struct iovec *grown = realloc(t->frame_iov, need * sizeof(struct iovec));
@@ -1334,10 +1366,6 @@ int terminal_emit_frame(Terminal *t, FILE *out) {
         t->frame_iov = grown;
         t->frame_iov_cap = need;
     }
-    if (fflush(out) != 0) {
-        return -1;
-    }
-    const char *prefix = t->move_cursor_to_top ? t->move_cursor_to_top : "";
     t->frame_iov[0].iov_base = (void *)prefix;
     t->frame_iov[0].iov_len = strlen(prefix);
     size_t n = 1;
@@ -1377,6 +1405,7 @@ int terminal_emit_frame(Terminal *t, FILE *out) {
             t->frame_iov[i].iov_len -= consumed;
         }
     }
+#endif
     frame_gate(t);
     return 0;
 }
@@ -1432,10 +1461,14 @@ void terminal_enforce_framerate(Terminal *t) {
     double elapsed = monotonic_seconds() - t->last_time_printed;
     if (elapsed < frame_delay) {
         double remaining = frame_delay - elapsed;
+#if defined(_WIN32)
+        win32_sleep(remaining);
+#else
         struct timespec ts;
         ts.tv_sec = (time_t)remaining;
         ts.tv_nsec = (long)((remaining - (double)ts.tv_sec) * 1e9);
         nanosleep(&ts, NULL);
+#endif
     }
     t->last_time_printed = monotonic_seconds();
 }
