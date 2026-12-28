@@ -684,6 +684,7 @@ static const char *swarm_next_frame(Effect *self, EngineCtx *ctx) {
             st->call_next = true;
         }
         if (st->current_swarm.len > 0) {
+            int64_t area = first_char_digit(st->active_swarm_area);
             for (size_t i = 0; i < st->current_swarm.len; i++) {
                 CharId id = st->current_swarm.items[i];
                 const char *active = ctx->terminal.arena.items[id].motion.active_path;
@@ -691,8 +692,7 @@ static const char *swarm_next_frame(Effect *self, EngineCtx *ctx) {
                     continue;
                 }
                 // Compare in place; only an adopted area needs its own copy.
-                if (strcmp(active, st->active_swarm_area) != 0 && strstr(active, "swarm_area") != NULL &&
-                    first_char_digit(active) > first_char_digit(st->active_swarm_area)) {
+                if (first_char_digit(active) > area && strstr(active, "swarm_area") != NULL) {
                     free(st->active_swarm_area);
                     st->active_swarm_area = malloc(strlen(active) + 1);
                     strcpy(st->active_swarm_area, active);

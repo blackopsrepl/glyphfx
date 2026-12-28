@@ -22,7 +22,7 @@ typedef struct {
 // grows); small maps keep the linear scan, which is cheaper for a handful of
 // entries. The owner may move (the character arena reallocs), so no
 // self-pointer is stored: `heap` is NULL while the inline buffer is in use.
-#define OM_INLINE 4
+#define OM_INLINE 2
 #define OM_INDEX_MIN 14
 
 typedef struct {

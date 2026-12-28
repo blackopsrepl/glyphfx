@@ -16,7 +16,7 @@ void character_init(EffectCharacter *ch, uint32_t character_id, const char *symb
     ch->east = CHAR_ID_NONE;
     ch->south = CHAR_ID_NONE;
     ch->west = CHAR_ID_NONE;
-    animation_init(&ch->animation, symbol);
+    animation_init(&ch->animation, ch->input_symbol);
     ch->animation.render_id = (int32_t)character_id;
 }
 

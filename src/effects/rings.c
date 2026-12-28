@@ -345,8 +345,7 @@ static int ring_add_character(Rings *st, EngineCtx *ctx, Ring *ring, CharId id, 
                 break;
             }
             Path *path = (Path *)om_get(&ctx->terminal.arena.items[id].motion.paths, path_id);
-            char waypoint_id[32];
-            snprintf(waypoint_id, sizeof(waypoint_id), "%zu", path->waypoints_len);
+            const char *waypoint_id = "0";  // first waypoint of a fresh path
             Waypoint wp;
             memset(&wp, 0, sizeof(wp));
             if (path_new_waypoint(path, rotated[k], NULL, 0, waypoint_id, &wp) != 0) {

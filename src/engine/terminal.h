@@ -137,7 +137,7 @@ struct Terminal {
     CharId *input_characters;
     size_t input_characters_len;
     CharId *added_characters;
-    size_t added_characters_len;
+    size_t added_characters_len, added_characters_cap;
     // Dense coordinate map over [1..map_right] x [1..map_top]; CHAR_ID_NONE
     // when empty. The reference uses an unordered map, but its keys are always
     // in-canvas coordinates, so a dense table is behaviorally identical.
@@ -151,7 +151,7 @@ struct Terminal {
     RenderMirror *render_mirror;  // per arena slot; see RenderMirror
     size_t render_mirror_len;
     CharId *visible_characters;
-    size_t visible_characters_len;
+    size_t visible_characters_len, visible_characters_cap;
     size_t *visible_positions;
     size_t visible_positions_len;
     uint32_t *render_cells;
@@ -181,6 +181,11 @@ struct Terminal {
     // without copying or rescanning the grid (render.asm's dirty cells).
     uint8_t *row_dirty;
     bool all_rows_dirty;
+#ifdef _WIN32
+    size_t packed_prefix;
+    size_t repack_rows;  // dirty suffix in top-to-bottom wire order
+    bool packed_valid;
+#endif
     // fx's emission state: a dirty byte per cell (rows padded to whole
     // 64-cell chunks), each row buffer's block start offsets, and the
     // scratch bitmap of a row's dirty blocks.

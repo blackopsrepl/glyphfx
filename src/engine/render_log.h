@@ -38,6 +38,7 @@ typedef struct {
     uint32_t limit;  // per-frame append cap; hitting it marks overflow
     bool on;
     bool overflow;
+    bool structural;  // sticky even after the append cap disables recording
 } RenderLog;
 
 extern RenderLog g_rlog;
@@ -49,6 +50,7 @@ extern RenderMirror *g_rlog_mirror;
 extern size_t g_rlog_mirror_len;
 
 static inline void rlog_mirror_move(CharId id, Coord coord) {
+    g_rlog.structural = true;
     if (g_rlog_mirror && (size_t)id < g_rlog_mirror_len) {
         g_rlog_mirror[id].coord = coord;
     }
@@ -61,12 +63,14 @@ static inline void rlog_mirror_handle(CharId id, VisualHandle version) {
 }
 
 static inline void rlog_mirror_layer(CharId id, int64_t layer) {
+    g_rlog.structural = true;
     if (g_rlog_mirror && (size_t)id < g_rlog_mirror_len) {
         g_rlog_mirror[id].layer = layer;
     }
 }
 
 static inline void rlog_mirror_visible(CharId id, bool visible) {
+    g_rlog.structural = true;
     if (g_rlog_mirror && (size_t)id < g_rlog_mirror_len) {
         g_rlog_mirror[id].visible = visible;
     }
@@ -94,6 +98,8 @@ static inline void rlog_push(CharId slot, uint32_t kind, uint32_t value) {
     if (g_rlog.len == g_rlog.cap) {
         render_log_grow();
         if (g_rlog.len == g_rlog.cap) {
+            g_rlog.on = false;
+            g_rlog.overflow = true;
             return;
         }
     }

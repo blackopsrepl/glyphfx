@@ -1,6 +1,7 @@
 #include "engine/input.h"
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "engine/terminal.h"
@@ -584,15 +585,171 @@ static bool split_csi(const char *sequence, size_t len, char *params, size_t par
     return true;
 }
 
+// True when every byte is printable ASCII (0x20..0x7e) or '\n': no tabs, no
+// CR, no escapes, no UTF-8. Those inputs skip the decoder, the escape parser
+// and the coordinate hash map entirely.
+static bool input_is_plain_ascii(const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') {
+            continue;
+        }
+        if (c < 0x20 || c > 0x7e) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fast path for plain ASCII. Mirrors preprocess_input's observable sequence
+// exactly: characters built in input order (state = default, like the
+// generic loop with no SGR), then gap cells filled row-major with
+// empty_state during materialization, per-row trailing-space trim, trailing
+// empty-row trim, and the same one-space fallback for empty content.
+static int preprocess_plain_ascii(Arena *arena, uint32_t *next_character_id, ColorFrequency *freq,
+                                  const TerminalConfig *config, const char *input_data, size_t len,
+                                  CharIdRows *out, PreprocessError *err) {
+    ActiveState state;
+    ActiveState empty_state;
+    active_state_default(&state);
+    active_state_default(&empty_state);
+
+    // Scan 1: row starts, newline count (max_row), widest row (max_column).
+    size_t nrows = 1;
+    size_t max_cols = 0;
+    size_t line_start = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (input_data[i] == '\n') {
+            size_t w = i - line_start;
+            if (w > max_cols) max_cols = w;
+            nrows++;
+            line_start = i + 1;
+        }
+    }
+    if (len - line_start > max_cols) max_cols = len - line_start;
+
+    size_t col_count = max_cols ? max_cols : 1;
+    size_t row_count = nrows;
+    // Reject pathological rectangles before mutating the arena.
+    if (row_count > SIZE_MAX / col_count || row_count * col_count > UINT32_MAX - arena->len ||
+        row_count * col_count > UINT32_MAX - *next_character_id ||
+        (row_count * col_count > 4096 && row_count * col_count / 8 > len)) return 1;
+    size_t need = arena->len + row_count * col_count;
+    // Leave room for canvas fill and effect characters, matching arena_alloc.
+    size_t cap = 64;
+    while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
+    if (cap < need || cap > SIZE_MAX / sizeof(EffectCharacter)) return 1;
+    need = cap;
+    if (need > arena->cap) {
+        EffectCharacter *items = realloc(arena->items, need * sizeof(*items));
+        if (!items) return err_invalid_color(err, "out of memory");
+        arena->items = items;
+        arena->cap = need;
+    }
+    // Arena IDs are sequential. Replay the byte widths rather than storing IDs.
+    CharId first = (CharId)arena->len;
+    for (size_t i = 0; i < len; i++) {
+        char c = input_data[i];
+        if (c == '\n') {
+            continue;
+        }
+        char sym[2] = {c, '\0'};
+        CharId id = build_character(arena, next_character_id, freq, config, sym, &state, err);
+        if (id == CHAR_ID_NONE) {
+            return -1;
+        }
+    }
+
+    // Pass 2: materialize rows, gaps row-major with empty_state.
+    out->rows = calloc(row_count, sizeof(CharIdRow));
+    if (!out->rows) {
+        return err_invalid_color(err, "out of memory");
+    }
+    out->len = 0;
+    int rc = 0;
+    size_t off = 0;
+    for (size_t r = 0; r < row_count; r++) {
+        size_t row_w = 0;
+        while (off + r + row_w < len && input_data[off + r + row_w] != '\n') row_w++;
+        CharIdRow line;
+        line.items = malloc(col_count * sizeof(CharId));
+        if (!line.items) {
+            rc = err_invalid_color(err, "out of memory");
+            break;
+        }
+        line.len = 0;
+        for (size_t cidx = 0; cidx < col_count; cidx++) {
+            CharId id;
+            if (cidx < row_w) {
+                id = first + (CharId)(off + cidx);
+            } else {
+                id = build_character(arena, next_character_id, freq, config, " ", &empty_state, err);
+                if (id == CHAR_ID_NONE) {
+                    free(line.items);
+                    rc = -1;
+                    break;
+                }
+            }
+            line.items[line.len++] = id;
+        }
+        if (rc != 0) {
+            break;
+        }
+        off += row_w;
+        while (line.len > 0) {
+            CharId last = line.items[line.len - 1];
+            EffectCharacter *ch = &arena->items[last];
+            if (strcmp(ch->input_symbol, " ") == 0 && !ch->animation.has_input_fg && !ch->animation.has_input_bg) {
+                line.len--;
+            } else {
+                break;
+            }
+        }
+        out->rows[out->len++] = line;
+    }
+    if (rc != 0) {
+        charidrows_free(out);
+        return rc;
+    }
+    while (out->len > 0 && out->rows[out->len - 1].len == 0) {
+        free(out->rows[out->len - 1].items);
+        out->len--;
+    }
+
+    if (out->len == 0) {
+        CharId id = build_character(arena, next_character_id, freq, config, " ", &state, err);
+        if (id == CHAR_ID_NONE) {
+            charidrows_free(out);
+            return -1;
+        }
+        // The row array already has at least one slot, even for empty input.
+        out->rows[0].items = malloc(sizeof(CharId));
+        if (!out->rows[0].items) {
+            charidrows_free(out);
+            return err_invalid_color(err, "out of memory");
+        }
+        out->rows[0].items[0] = id;
+        out->rows[0].len = 1;
+        out->len = 1;
+    }
+    return 0;
+}
+
 int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *freq, const TerminalConfig *config,
                      const char *input_data, CharIdRows *out, PreprocessError *err) {
     err->status = PREPROCESS_OK;
     err->message[0] = '\0';
     err->sequence[0] = '\0';
 
+    size_t input_len = strlen(input_data);
+    if (input_is_plain_ascii(input_data, input_len)) {
+        int rc = preprocess_plain_ascii(arena, next_character_id, freq, config, input_data, input_len, out, err);
+        if (rc != 1) return rc;
+    }
+
     uint32_t *chars = NULL;
     size_t nchars = 0;
-    if (utf8_decode_strict(input_data, strlen(input_data), &chars, &nchars, NULL) != 0) {
+    if (utf8_decode_strict(input_data, input_len, &chars, &nchars, NULL) != 0) {
         return err_invalid_color(err, "invalid UTF-8 input");
     }
 

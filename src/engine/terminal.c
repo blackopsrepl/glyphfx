@@ -490,7 +490,19 @@ CharId terminal_get_character_by_input_coord(const Terminal *t, Coord coord) {
     return map_get(t, coord);
 }
 
+static void append_character(CharId **items, size_t *len, size_t *cap, CharId id) {
+    if (*len == *cap) {
+        size_t next = *cap ? *cap * 2 : 64;
+        CharId *grown = realloc(*items, next * sizeof(CharId));
+        if (!grown) abort();
+        *items = grown;
+        *cap = next;
+    }
+    (*items)[(*len)++] = id;
+}
+
 CharId terminal_add_character(Terminal *t, const char *symbol, Coord coord) {
+    g_rlog.structural = true;
     CharId id = arena_alloc(&t->arena);
     EffectCharacter *ch = &t->arena.items[id];
     character_init(ch, t->next_character_id, symbol, coord.column, coord.row);
@@ -504,8 +516,7 @@ CharId terminal_add_character(Terminal *t, const char *symbol, Coord coord) {
     if ((size_t)id < t->render_mirror_len) {
         mirror_fill(t, id);
     }
-    t->added_characters = realloc(t->added_characters, (t->added_characters_len + 1) * sizeof(CharId));
-    t->added_characters[t->added_characters_len++] = id;
+    append_character(&t->added_characters, &t->added_characters_len, &t->added_characters_cap, id);
     return id;
 }
 
@@ -529,9 +540,7 @@ void terminal_set_character_visibility(Terminal *t, CharId id, bool is_visible) 
     }
     if (is_visible) {
         t->visible_positions[index] = t->visible_characters_len;
-        t->visible_characters =
-            realloc(t->visible_characters, (t->visible_characters_len + 1) * sizeof(CharId));
-        t->visible_characters[t->visible_characters_len++] = id;
+        append_character(&t->visible_characters, &t->visible_characters_len, &t->visible_characters_cap, id);
     } else {
         size_t position = t->visible_positions[index];
         t->visible_positions[index] = NOT_VISIBLE;
@@ -836,7 +845,25 @@ static void update_render_cells(Terminal *t, size_t *out_width, size_t *out_heig
     }
     render_log_bind(t);
     bool overflow = g_rlog.overflow;
-    if (t->grid_incremental && t->grid_ready && t->lists_valid && !overflow) {
+    if (t->grid_incremental && t->grid_ready && t->lists_valid && overflow && !g_rlog.structural) {
+        // Only handles changed, including the unrecorded tail. Ownership and
+        // collision lists are intact; read the final winner once per cell.
+        for (size_t row = 0; row < height; row++) {
+            size_t start = row * width;
+            uint8_t *dirty = t->cell_dirty + row * t->dirty_stride;
+            for (size_t col = 0; col < width; col++) {
+                size_t i = start + col;
+                uint32_t owner = t->render_cells[i];
+                VisualHandle vis = owner == RENDER_EMPTY ? 0 : t->render_mirror[owner].vis;
+                if (t->cell_visual[i] != vis) {
+                    t->cell_visual[i] = vis;
+                    dirty[col] = 1;
+                    t->row_dirty[row] = 1;
+                }
+            }
+        }
+        overflow = false;
+    } else if (t->grid_incremental && t->grid_ready && t->lists_valid && !overflow) {
         // Few mutations: the change log keeps the grid current and the paint
         // walk is skipped entirely (the asm renderer's log replay).
         grid_replay(t, width);
@@ -848,6 +875,7 @@ static void update_render_cells(Terminal *t, size_t *out_width, size_t *out_heig
     }
     g_rlog.len = 0;
     g_rlog.overflow = false;
+    g_rlog.structural = false;
     // Mode selection. A frame that overflowed the log while replaying shows the
     // grid is changing faster than a log can carry it, so the walk takes over.
     // From the walk, one cheap probe frame (small cap, no list rebuild) decides
@@ -873,7 +901,9 @@ static void update_render_cells(Terminal *t, size_t *out_width, size_t *out_heig
     uint32_t limit = (uint32_t)(t->visible_characters_len / 4 + 64);
     g_rlog.limit = limit;
     while (g_rlog.cap < limit) {
+        uint32_t before = g_rlog.cap;
         render_log_grow();
+        if (before == g_rlog.cap) break;
     }
     *out_width = width;
     *out_height = height;
@@ -1125,6 +1155,9 @@ static void row_cache_ensure(Terminal *t, size_t width, size_t height) {
         fputs("glyphfx: out of memory (visual grids)\n", stderr);
         abort();
     }
+#ifdef _WIN32
+    t->packed_valid = false;
+#endif
     t->row_dirty = calloc(height ? height : 1, sizeof(uint8_t));
     t->all_rows_dirty = true;
     t->cell_head = malloc((cells ? cells : 1) * sizeof(int32_t));
@@ -1139,7 +1172,9 @@ static void row_cache_ensure(Terminal *t, size_t width, size_t height) {
     t->grid_ready = false;
     t->lists_valid = false;
     t->want_lists = false;
-    t->grid_incremental = false;
+    // Build ownership once on the first frame. Otherwise dense color-only
+    // effects overflow every probe and never get a valid list to reuse.
+    t->grid_incremental = true;
     t->walk_frames = 0;
     t->probing = false;
     t->cache_width = width;
@@ -1202,6 +1237,9 @@ void terminal_render_rows(Terminal *t) {
             t->row_bytes[row] = t->row_store[row * 2 + t->row_sel[row]];
         }
         uint8_t *dirty = t->cell_dirty + row * t->dirty_stride;
+#ifdef _WIN32
+        if (row + 1 > t->repack_rows) t->repack_rows = row + 1;
+#endif
         t->row_dirty[row] = 0;
         // fx's emission: a row never built, or mostly dirty, is formatted
         // whole; a single dirty run of blocks is patched in place; more runs
@@ -1321,6 +1359,9 @@ const char *terminal_get_formatted_output_string(Terminal *t) {
     size_t height = t->visible_top > 0 ? (size_t)t->visible_top : 0;
     (void)width;
     StrBuf *sb = &t->output_buffer;
+#ifdef _WIN32
+    t->packed_valid = false;
+#endif
     sb_clear(sb);
     for (size_t row_index = height; row_index-- > 0;) {
         sb_append(sb, t->row_bytes[row_index], t->row_lens[row_index]);
@@ -1346,13 +1387,24 @@ int terminal_emit_frame(Terminal *t, FILE *out) {
     // by the string path) and issue one raw write. The buffer is ours, so
     // the caller never sees a partial frame.
     StrBuf *sb = &t->output_buffer;
-    sb_clear(sb);
     size_t prefix_len = strlen(prefix);
-    sb_reserve(sb, prefix_len);
-    sb_append(sb, prefix, prefix_len);
-    for (size_t row = height; row-- > 0;) {
+    size_t row = height;
+    if (t->packed_valid && t->packed_prefix == prefix_len &&
+        (!prefix_len || !memcmp(sb->data, prefix, prefix_len))) {
+        size_t keep = prefix_len;
+        while (row > t->repack_rows) keep += t->row_lens[--row];
+        sb->len = keep;
+    } else {
+        sb_clear(sb);
+        sb_append(sb, prefix, prefix_len);
+    }
+    while (row) {
+        --row;
         sb_append(sb, t->row_bytes[row], t->row_lens[row]);
     }
+    t->packed_valid = true;
+    t->packed_prefix = prefix_len;
+    t->repack_rows = 0;
     if (win32_write_all(out, sb->data, sb->len) != 0) {
         return -1;
     }

@@ -270,7 +270,7 @@ static void path_replace_segment(Path *p, size_t index, const Segment *seg) {
 static void path_insert_segment_front(Path *p, const Segment *seg) {
     p->geometry_revision++;
     if (p->segments_len == p->segments_cap) {
-        size_t cap = p->segments_cap ? p->segments_cap * 2 : 8;
+        size_t cap = p->segments_cap ? p->segments_cap * 2 : 1;
         Segment *grown = realloc(p->segments, cap * sizeof(Segment));
         if (!grown) {
             return;
@@ -793,9 +793,9 @@ static inline bool motion_take_batch(EngineCtx *ctx, CharId id, bool *animation_
     m->step = p->current_step;
     ctx->motion_words[batch->word].step[lane] = (double)m->step;
     ch->motion.previous_coord = ch->motion.current_coord;
-    // Preserve the renderer's replay contract, including unchanged coordinates
-    // after another move within this frame.
-    motion_set_coordinate(&ch->motion, next);
+    // Compare against the live position, never the older replayed cell.
+    // A move away and back still records both changes.
+    if (!coord_eq(next, ch->motion.current_coord)) motion_set_coordinate(&ch->motion, next);
     return true;
 }
 
@@ -830,22 +830,18 @@ static uint64_t motion_retire_idle(EngineCtx *ctx, uint64_t slots) {
     return retry;
 }
 
-static Coord path_step(EngineCtx *ctx, Effect *effect, CharId id, const char *path_id) {
-    EffectCharacter *ch = &ctx->terminal.arena.items[id];
-    Motion *m = &ch->motion;
-    Path *p = m->active_path_slot_valid ? (Path *)om_value_at(&m->paths, m->active_path_slot) : NULL;
-    if (!p) {
-        long s = om_slot(&m->paths, path_id);
-        if (s < 0) {
-            return m->current_coord;
-        }
-        m->active_path_slot = (size_t)s;
+static inline Path *live_path(Motion *m) {
+    if (!m->active_path) return NULL;
+    if (!m->active_path_slot_valid) {
+        long slot = om_slot(&m->paths, m->active_path);
+        if (slot < 0) return NULL;
+        m->active_path_slot = (size_t)slot;
         m->active_path_slot_valid = true;
-        p = (Path *)om_value_at(&m->paths, (size_t)s);
     }
-    if (!p) {
-        return m->current_coord;
-    }
+    return om_value_at(&m->paths, m->active_path_slot);
+}
+
+static Coord path_step(EngineCtx *ctx, Effect *effect, CharId id, Path *p, bool *dispatched) {
     Coord mirrored;
     if (mirror_step(ctx, id, p, &mirrored)) return mirrored;
     if (p->max_steps == 0 || p->current_step >= p->max_steps || p->total_distance == 0.0) {
@@ -861,7 +857,7 @@ static Coord path_step(EngineCtx *ctx, Effect *effect, CharId id, const char *pa
     size_t i = 0;
     // A dispatched event can mutate the path map (the handler runs reentrantly),
     // so re-resolve after any dispatch; otherwise the pointer above is kept.
-    bool dispatched = false;
+
     for (;;) {
         if (i >= p->segments_len) {
             break;
@@ -876,9 +872,12 @@ static Coord path_step(EngineCtx *ctx, Effect *effect, CharId id, const char *pa
                 if (observes_event(ctx, id, EVENT_SEGMENT_ENTERED)) {
                     CallerKey key;
                     engine_caller_from_waypoint(&p->segments[i].end, &key);
+                    *dispatched = true;
                     engine_handle_event(ctx, effect, id, EVENT_SEGMENT_ENTERED, &key);
                     caller_key_free(&key);
-                    dispatched = true;
+                    Motion *m = &ctx->terminal.arena.items[id].motion;
+                    p = live_path(m);
+                    if (!p || i >= p->segments_len) return m->current_coord;
                 }
             }
             break;
@@ -895,38 +894,34 @@ static Coord path_step(EngineCtx *ctx, Effect *effect, CharId id, const char *pa
                     p->segments[i].enter_event_triggered = true;
                     CallerKey key;
                     engine_caller_from_waypoint(&p->segments[i].end, &key);
+                    *dispatched = true;
                     engine_handle_event(ctx, effect, id, EVENT_SEGMENT_ENTERED, &key);
                     caller_key_free(&key);
-                    dispatched = true;
-                }
-                p = (Path *)om_value_at(&m->paths, m->active_path_slot);
-                if (!p) {
-                    return m->current_coord;
+                    Motion *m = &ctx->terminal.arena.items[id].motion;
+                    p = live_path(m);
+                    if (!p || i >= p->segments_len) return m->current_coord;
                 }
                 if (!p->segments[i].exit_event_triggered) {
                     p->segments[i].exit_event_triggered = true;
                     CallerKey key;
                     engine_caller_from_waypoint(&p->segments[i].end, &key);
+                    *dispatched = true;
                     engine_handle_event(ctx, effect, id, EVENT_SEGMENT_EXITED, &key);
                     caller_key_free(&key);
-                    dispatched = true;
+                    Motion *m = &ctx->terminal.arena.items[id].motion;
+                    p = live_path(m);
+                    if (!p || i >= p->segments_len) return m->current_coord;
                 }
             }
         }
         i += 1;
-    }
-    if (dispatched) {
-        p = m->active_path_slot_valid ? (Path *)om_value_at(&m->paths, m->active_path_slot) : NULL;
-    }
-    if (!p || p->segments_len == 0) {
-        return m->current_coord;
     }
     bool over = active < 0;
     if (over) {
         active = (long)p->segments_len - 1;
         distance_to_travel += p->segments[active].distance;
     }
-    if (!dispatched) mirror_capture(ctx, id, p, (size_t)active, over);
+    if (!*dispatched) mirror_capture(ctx, id, p, (size_t)active, over);
     Segment *seg = &p->segments[active];
     double t;
     if (seg->distance == 0.0) {
@@ -951,26 +946,18 @@ static inline void motion_move_now(EngineCtx *ctx, Effect *effect, CharId id) {
         return;
     }
     const char *active = ch->motion.active_path;
-    Path *p = ch->motion.active_path_slot_valid
-                  ? (Path *)om_value_at(&ch->motion.paths, ch->motion.active_path_slot)
-                  : (Path *)om_get(&ch->motion.paths, active);
-    if (!p || p->segments_len == 0) {
-        return;
+    Path *p = live_path(&ch->motion);
+    if (!p || !p->segments_len) return;
+    bool dispatched = false;
+    Coord new_coord = path_step(ctx, effect, id, p, &dispatched);
+    if (dispatched) {
+        ch = &ctx->terminal.arena.items[id];
+        active = ch->motion.active_path;
+        p = live_path(&ch->motion);
     }
-    Coord new_coord = path_step(ctx, effect, id, active);
-    ch = &ctx->terminal.arena.items[id];
-    motion_set_coordinate(&ch->motion, new_coord);
-
-    active = ch->motion.active_path;
-    if (!active) {
-        return;
-    }
-    p = ch->motion.active_path_slot_valid
-            ? (Path *)om_value_at(&ch->motion.paths, ch->motion.active_path_slot)
-            : (Path *)om_get(&ch->motion.paths, active);
-    if (!p) {
-        return;
-    }
+    if (dispatched || !coord_eq(new_coord, ch->motion.current_coord))
+        motion_set_coordinate(&ch->motion, new_coord);
+    if (!p) return;
     if (p->current_step == p->max_steps) {
         if (p->hold_time != 0 && p->hold_time_remaining == p->hold_time) {
             if (observes_event(ctx, id, EVENT_PATH_HOLDING)) {

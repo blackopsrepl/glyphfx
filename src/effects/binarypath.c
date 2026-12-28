@@ -38,7 +38,7 @@ typedef struct {
 typedef struct {
     CharId character;
     BpIdVec binary_characters;
-    BpIdVec pending_binary_characters;
+    size_t launched;
     Coord input_coord;
     bool is_active;
 } BinaryRep;
@@ -104,15 +104,6 @@ static void bp_idvec_push(BpIdVec *v, CharId id) {
     v->items[v->len++] = id;
 }
 
-static CharId bp_idvec_remove0(BpIdVec *v) {
-    CharId value = v->items[0];
-    for (size_t i = 1; i < v->len; i++) {
-        v->items[i - 1] = v->items[i];
-    }
-    v->len -= 1;
-    return value;
-}
-
 static void bp_idvec_free(BpIdVec *v) {
     free(v->items);
     v->items = NULL;
@@ -122,7 +113,6 @@ static void bp_idvec_free(BpIdVec *v) {
 
 static void binrep_free(BinaryRep *rep) {
     bp_idvec_free(&rep->binary_characters);
-    bp_idvec_free(&rep->pending_binary_characters);
 }
 
 static void binrep_push(BinaryRep **arr, size_t *len, size_t *cap, BinaryRep rep) {
@@ -140,9 +130,7 @@ static void binrep_push(BinaryRep **arr, size_t *len, size_t *cap, BinaryRep rep
 
 static BinaryRep binrep_remove(BinaryRep *arr, size_t *len, size_t index) {
     BinaryRep value = arr[index];
-    for (size_t i = index + 1; i < *len; i++) {
-        arr[i - 1] = arr[i];
-    }
+    memmove(arr + index, arr + index + 1, (*len - index - 1) * sizeof(*arr));
     (*len)--;
     memset(&arr[*len], 0, sizeof(BinaryRep));
     return value;
@@ -231,6 +219,47 @@ static BpIdVec bp_group_remove0(BinaryPath *st) {
     return value;
 }
 
+// Copy the geometry that path_new_waypoint produced for one coordinate
+// sequence (waypoints, segments and the derived scalars) from tmpl into dst,
+// so sibling paths skip per-waypoint re-construction. Safe at this call
+// site: waypoint ids are interned (table-owned, shallow copy is enough),
+// these paths carry no bezier allocations, and dst keeps the identity, path
+// id, speed and ease that motion_new_path gave it. dst's current arrays are
+// released; on failure dst is left empty and -1 is returned.
+static int bp_clone_path_geometry(Path *dst, const Path *tmpl) {
+    free(dst->waypoints);
+    free(dst->segments);
+    dst->waypoints = NULL;
+    dst->segments = NULL;
+    dst->waypoints_len = dst->waypoints_cap = 0;
+    dst->segments_len = dst->segments_cap = 0;
+    if (tmpl->waypoints_len) {
+        dst->waypoints = malloc(tmpl->waypoints_len * sizeof(Waypoint));
+        if (!dst->waypoints) {
+            return -1;
+        }
+        memcpy(dst->waypoints, tmpl->waypoints, tmpl->waypoints_len * sizeof(Waypoint));
+        dst->waypoints_len = tmpl->waypoints_len;
+        dst->waypoints_cap = tmpl->waypoints_len;
+    }
+    if (tmpl->waypoints_len) {
+        dst->segments = malloc(tmpl->waypoints_len * sizeof(Segment));
+        if (!dst->segments) {
+            free(dst->waypoints);
+            dst->waypoints = NULL;
+            dst->waypoints_len = dst->waypoints_cap = 0;
+            return -1;
+        }
+        if (tmpl->segments_len) memcpy(dst->segments, tmpl->segments, tmpl->segments_len * sizeof(Segment));
+        dst->segments_len = tmpl->segments_len;
+        dst->segments_cap = tmpl->waypoints_len;
+    }
+    dst->total_distance = tmpl->total_distance;
+    dst->geometry_revision = tmpl->geometry_revision;
+    dst->max_steps = tmpl->max_steps;
+    return 0;
+}
+
 static int binarypath_build(Effect *self, EngineCtx *ctx) {
     BinaryPath *st = self->state;
     BinaryPathConfig *cfg = &st->config;
@@ -313,7 +342,6 @@ static int binarypath_build(Effect *self, EngineCtx *ctx) {
             char one[2] = {binary_string[k], '\0'};
             CharId added = terminal_add_character(&ctx->terminal, one, coord_new(0, 0));
             bp_idvec_push(&rep.binary_characters, added);
-            bp_idvec_push(&rep.pending_binary_characters, added);
         }
         binrep_push(&st->pending, &st->pending_len, &st->pending_cap, rep);
     }
@@ -325,6 +353,7 @@ static int binarypath_build(Effect *self, EngineCtx *ctx) {
         BinaryRep *rep = &st->pending[ri];
         CoordVec path_coords;
         coordvec_init(&path_coords);
+        Path *tmpl = NULL;  // per-rep path geometry template, freed below
         Coord starting_coord = canvas_random_coord(&ctx->terminal.canvas, &ctx->rng, true, false);
         coordvec_push(&path_coords, starting_coord);
         BinaryOrientation last_orientation = (BinaryOrientation)rng_choice_index(&ctx->rng, 2);
@@ -363,30 +392,55 @@ static int binarypath_build(Effect *self, EngineCtx *ctx) {
         for (size_t bi = 0; bi < rep->binary_characters.len && rc == 0; bi++) {
             CharId bin_char = rep->binary_characters.items[bi];
             const char *path_id = NULL;
-            {
-                Motion *motion = &ctx->terminal.arena.items[bin_char].motion;
-                motion_set_coordinate(motion, path_coords.items[0]);
+            Motion *motion = &ctx->terminal.arena.items[bin_char].motion;
+            motion_set_coordinate(motion, path_coords.items[0]);
+            // Every bit starts one tick after its predecessor on the same
+            // route. Only the head and tail need independent path clocks:
+            // the tail keeps the active set live through the last step.
+            if (bi == 0 || bi + 1 == rep->binary_characters.len) {
                 if (motion_new_path(motion, cfg->movement_speed, false, no_ease, false, 0, 0, false, "",
                                     &path_id) != 0) {
                     rc = -1;
                     break;
                 }
                 Path *path = (Path *)om_get(&motion->paths, path_id);
-                for (size_t k = 0; k < path_coords.len; k++) {
-                    Waypoint wp;
-                    memset(&wp, 0, sizeof(wp));
-                    if (path_new_waypoint(path, path_coords.items[k], NULL, 0, "", &wp) != 0) {
-                        waypoint_free(&wp);
+                if (tmpl) {
+                    // Sibling bit: same coordinate sequence, skip per-waypoint
+                    // construction and clone the completed geometry instead.
+                    if (bp_clone_path_geometry(path, tmpl) != 0) {
                         rc = -1;
                         break;
                     }
-                    waypoint_free(&wp);
+                } else {
+                    for (size_t k = 0; k < path_coords.len; k++) {
+                        Waypoint wp;
+                        memset(&wp, 0, sizeof(wp));
+                        if (path_new_waypoint(path, path_coords.items[k], NULL, 0, "", &wp) != 0) {
+                            waypoint_free(&wp);
+                            rc = -1;
+                            break;
+                        }
+                        waypoint_free(&wp);
+                    }
+                    if (rc != 0) {
+                        break;
+                    }
+                    // Snapshot into a locally-owned template: the pointer to
+                    // bit 0's own Path must not outlive its activation, which
+                    // can dispatch events.
+                    tmpl = calloc(1, sizeof(Path));
+                    if (!tmpl || bp_clone_path_geometry(tmpl, path) != 0) {
+                        free(tmpl);
+                        tmpl = NULL;
+                        rc = -1;
+                        break;
+                    }
                 }
                 if (rc != 0) {
                     break;
                 }
+                engine_activate_path(ctx, self, bin_char, path_id);
             }
-            engine_activate_path(ctx, self, bin_char, path_id);
             ctx->terminal.arena.items[bin_char].layer = 1;
             renderer_layer(bin_char, 1);
             const Color *color =
@@ -414,6 +468,11 @@ static int binarypath_build(Effect *self, EngineCtx *ctx) {
                     engine_activate_scene(ctx, self, bin_char, scene_id);
                 }
             }
+        }
+        if (tmpl) {
+            free(tmpl->waypoints);
+            free(tmpl->segments);
+            free(tmpl);
         }
         coordvec_free(&path_coords);
     }
@@ -583,14 +642,18 @@ static const char *binarypath_next_frame(Effect *self, EngineCtx *ctx) {
             if (st->active_len > 0) {
                 BinaryRep *active = st->active;
                 size_t active_len = st->active_len;
+                size_t active_cap = st->active_cap;
                 st->active = NULL;
                 st->active_len = 0;
                 st->active_cap = 0;
                 for (size_t i = 0; i < active_len; i++) {
                     BinaryRep *rep = &active[i];
-                    if (rep->pending_binary_characters.len > 0) {
-                        CharId next_char = bp_idvec_remove0(&rep->pending_binary_characters);
-                        ac_insert(&ctx->active_characters, next_char);
+                    size_t n = rep->binary_characters.len;
+                    CharId *bits = rep->binary_characters.items;
+                    if (rep->launched < n) {
+                        CharId next_char = bits[rep->launched++];
+                        if (rep->launched == 1 || rep->launched == n)
+                            ac_insert(&ctx->active_characters, next_char);
                         terminal_set_character_visibility(&ctx->terminal, next_char, true);
                     } else if (binary_rep_travel_complete(ctx, rep)) {
                         for (size_t k = 0; k < rep->binary_characters.len; k++) {
@@ -601,6 +664,18 @@ static const char *binarypath_next_frame(Effect *self, EngineCtx *ctx) {
                         terminal_set_character_visibility(&ctx->terminal, rep->character, true);
                         engine_activate_scene(ctx, self, rep->character, "collapse_scn");
                         ac_insert(&ctx->active_characters, rep->character);
+                        continue;
+                    }
+                    // Intermediate bits have a fixed glyph and color, no
+                    // callbacks, and no easing of their own. Read backwards
+                    // before the head advances, so each takes the previous
+                    // tick's position, including repeated rounded cells.
+                    size_t end = rep->launched == n ? n - 1 : rep->launched;
+                    for (size_t k = end; k > 1; --k) {
+                        Motion *bit = &ctx->terminal.arena.items[bits[k - 1]].motion;
+                        Coord next = ctx->terminal.arena.items[bits[k - 2]].motion.current_coord;
+                        bit->previous_coord = bit->current_coord;
+                        if (!coord_eq(next, bit->current_coord)) motion_set_coordinate(bit, next);
                     }
                 }
                 size_t keep = 0;
@@ -616,10 +691,10 @@ static const char *binarypath_next_frame(Effect *self, EngineCtx *ctx) {
                 }
                 st->active = active;
                 st->active_len = keep;
-                st->active_cap = active_len;
+                st->active_cap = active_cap;
             }
 
-            if (ac_is_empty(&ctx->active_characters)) {
+            if (!st->active_len && !st->pending_len && ac_is_empty(&ctx->active_characters)) {
                 st->phase = BINARY_WIPE;
             }
         }

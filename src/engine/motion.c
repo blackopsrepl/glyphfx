@@ -94,7 +94,10 @@ void path_free(Path *p) {
 
 static void path_push_waypoint(Path *p, Waypoint wp) {
     if (p->waypoints_len == p->waypoints_cap) {
-        size_t cap = p->waypoints_cap ? p->waypoints_cap * 2 : 8;
+        // Most paths stop after one waypoint. Once a second arrives,
+        // resume the normal multi-waypoint growth policy.
+        size_t cap = p->waypoints_cap ? p->waypoints_cap * 2 : 1;
+        if (cap == 2) cap = 8;
         Waypoint *grown = realloc(p->waypoints, cap * sizeof(Waypoint));
         if (!grown) {
             return;
@@ -142,6 +145,15 @@ static void add_waypoint_to_path(Path *p, Waypoint waypoint) {
     p->max_steps = py_round_half_even(p->total_distance / p->speed);
 }
 
+// Path IDs are unsigned decimal ASCII, independent of the current locale.
+static void decimal_id(char buf[32], size_t n) {
+    char digits[32];
+    size_t i = 0;
+    do { digits[i++] = (char)('0' + n % 10); n /= 10; } while (n);
+    while (i) *buf++ = digits[--i];
+    *buf = 0;
+}
+
 int path_new_waypoint(Path *p, Coord coord, const Coord *bezier, size_t bezier_len, const char *waypoint_id,
                       Waypoint *out) {
     Waypoint wp;
@@ -154,7 +166,7 @@ int path_new_waypoint(Path *p, Coord coord, const Coord *bezier, size_t bezier_l
         // and below the current length, so id = length is always new.
         if (p->custom_waypoint_ids) {
             for (;;) {
-                snprintf(candidate, sizeof(candidate), "%zu", current_id);
+                decimal_id(candidate, current_id);
                 bool exists = false;
                 for (size_t i = 0; i < p->waypoints_len; i++) {
                     if (p->waypoints[i].waypoint_id && strcmp(p->waypoints[i].waypoint_id, candidate) == 0) {
@@ -168,7 +180,7 @@ int path_new_waypoint(Path *p, Coord coord, const Coord *bezier, size_t bezier_l
                 current_id++;
             }
         } else {
-            snprintf(candidate, sizeof(candidate), "%zu", current_id);
+            decimal_id(candidate, current_id);
         }
         wp.waypoint_id = strtab_intern(candidate);
     } else {
@@ -235,7 +247,7 @@ int motion_new_path(Motion *m, double speed, bool has_ease, Easing ease, bool ha
     if (path_id[0] == '\0') {
         size_t current_id = om_len(&m->paths);
         for (;;) {
-            snprintf(auto_id, sizeof(auto_id), "%zu", current_id);
+            decimal_id(auto_id, current_id);
             if (!om_contains(&m->paths, auto_id)) {
                 break;
             }

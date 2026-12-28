@@ -125,7 +125,7 @@ typedef struct Scene {
 struct Easing;
 
 typedef struct {
-    OrdMap scenes;  // char* -> Scene*
+    VisualHandle current_visual;
     const char *active_scene;  // process-lifetime interned name, or NULL
     Scene *active_scene_ref;  // borrowed; the scene active_scene names, or NULL
     bool use_xterm_colors;
@@ -137,8 +137,8 @@ typedef struct {
     bool has_input_bg;
     Color input_bg_color;
     bool input_bold;
-    VisualHandle current_visual;
     int32_t render_id;  // arena index, for the renderer's change log
+    OrdMap scenes;  // cold lookup storage follows the playback fields
 } Animation;
 
 void animation_init(Animation *anim, const char *input_symbol);

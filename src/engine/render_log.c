@@ -12,6 +12,10 @@ size_t g_rlog_mirror_len;
 static Terminal *g_target;
 
 void render_log_bind(Terminal *t) {
+    if (t != g_target) {
+        g_rlog.structural = true;
+        if (t) t->grid_ready = false;
+    }
     g_target = t;
     g_rlog_mirror = t ? t->render_mirror : (RenderMirror *)NULL;
     g_rlog_mirror_len = t ? t->render_mirror_len : 0;

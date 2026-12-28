@@ -57,12 +57,12 @@ typedef struct {
 typedef struct {
     int32_t render_id;  // arena index, for the renderer's change log
     OrdMap paths;  // char* -> Path*
+    const char *completed_path;  // interned path id, or NULL
     Coord current_coord;
     Coord previous_coord;
-    const char *active_path;  // interned path id, or NULL
     size_t active_path_slot;  // cached OrdMap slot for the active path
     bool active_path_slot_valid;
-    const char *completed_path;  // interned path id, or NULL
+    const char *active_path;  // interned path id, or NULL
 } Motion;
 
 void waypoint_free(Waypoint *w);

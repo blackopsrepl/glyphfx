@@ -14,6 +14,7 @@
 typedef struct {
     CometConfig config;
     OrigCast cast;
+    double *flight;  // [eased position, sine lift] per age and trail slot
     int64_t *launch;   // launch frame per character
     double *lift;      // arc height per character, in rows
     CharId *trail;     // trail_length added characters per input character
@@ -72,6 +73,25 @@ static int comet_build(Effect *self, EngineCtx *ctx) {
     if (!st->launch || !st->lift || !st->state || !st->trail || !st->trail_symbols) {
         return -1;
     }
+    // All comets share a clock relative to launch. Bound the optional table
+    // for custom long flights; the scalar fallback uses the same operations.
+    if (cfg->flight_frames > 0 && cfg->flight_frames <= 65536 && cfg->trail_length >= 0 &&
+        cfg->trail_length < 65536 / cfg->flight_frames) {
+        size_t stride = (size_t)cfg->trail_length + 1;
+        st->flight = malloc((size_t)cfg->flight_frames * stride * 2 * sizeof(double));
+        if (st->flight) {
+            for (int64_t age = 0; age < cfg->flight_frames; age++) {
+                double p = (double)age / (double)cfg->flight_frames;
+                for (size_t k = 0; k < stride; k++) {
+                    double q = p - (double)k * TRAIL_SPACING / (double)cfg->flight_frames;
+                    if (q < 0.0) break;
+                    double *pair = st->flight + 2 * ((size_t)age * stride + k);
+                    pair[0] = easing_ease(&cfg->flight_ease, q);
+                    pair[1] = sin(pair[0] * M_PI);
+                }
+            }
+        }
+    }
     // Launch frame: the group's slot plus a per-character jitter.
     size_t *index_of = calloc(ctx->terminal.arena.len + 1, sizeof(size_t));
     for (size_t i = 0; i < n; i++) {
@@ -111,10 +131,11 @@ static int comet_build(Effect *self, EngineCtx *ctx) {
 
 // Position along the arc at eased progress e: straight from the origin to
 // home, lifted by a half sine so every flight bows upward.
-static Coord arc_point(const Comet *st, const EffectCharacter *ch, size_t i, double e) {
+static Coord arc_point(const Comet *st, const EffectCharacter *ch, size_t i, double p, const double *pair) {
+    double e = pair ? pair[0] : easing_ease(&st->config.flight_ease, p);
     double x = (double)st->origin.column + (double)(ch->input_coord.column - st->origin.column) * e;
     double y = (double)st->origin.row + (double)(ch->input_coord.row - st->origin.row) * e;
-    y += sin(e * M_PI) * st->lift[i];
+    y += (pair ? pair[1] : sin(e * M_PI)) * st->lift[i];
     // Flights skim the top edge rather than leaving a short canvas.
     double top = (double)st->top_row;
     if (y > top) {
@@ -135,10 +156,14 @@ static void fly(EngineCtx *ctx, Comet *st, size_t i, int64_t f) {
     const EffectCharacter *ch = &ctx->terminal.arena.items[id];
     const Color *fin = st->cast.has_final[i] ? &st->cast.final[i] : &cfg->comet_color;
     double p = (double)(f - st->launch[i]) / (double)cfg->flight_frames;
-    Color head = orig_mix(fin, &cfg->comet_color, 0.6);
-    orig_layer(ctx, id, 2);
-    orig_look(ctx, id, orig_input_symbol(ctx, id), &head, NULL);
-    orig_place(ctx, id, arc_point(st, ch, i, easing_ease(&cfg->flight_ease, p)));
+    const double *curve = st->flight ? st->flight + 2 * (size_t)(f - st->launch[i]) *
+                                                ((size_t)cfg->trail_length + 1) : NULL;
+    if (!st->state[i]) {
+        Color head = orig_mix(fin, &cfg->comet_color, 0.6);
+        orig_layer(ctx, id, 2);
+        orig_look(ctx, id, orig_input_symbol(ctx, id), &head, NULL);
+    }
+    orig_place(ctx, id, arc_point(st, ch, i, p, curve));
     const Color *bg = &ctx->terminal.config.terminal_background_color;
     size_t n_sym = cfg->trail_symbols.len;
     for (int64_t k = 0; k < cfg->trail_length; k++) {
@@ -148,11 +173,15 @@ static void fly(EngineCtx *ctx, Comet *st, size_t i, int64_t f) {
             orig_hide(ctx, tid);
             continue;
         }
-        double age = (double)(k + 1) / (double)(cfg->trail_length + 1);
-        size_t s = (size_t)(age * (double)n_sym);
-        Color c = orig_mix(fin, bg, age);
-        orig_look(ctx, tid, st->trail_symbols[s < n_sym ? s : n_sym - 1], &c, NULL);
-        orig_place(ctx, tid, arc_point(st, ch, i, easing_ease(&cfg->flight_ease, pk)));
+        // A particle's color and glyph depend on its slot, not its position.
+        double previous = (double)(f - st->launch[i] - 1) / (double)cfg->flight_frames;
+        if (!st->state[i] || previous < (double)(k + 1) * TRAIL_SPACING / (double)cfg->flight_frames) {
+            double age = (double)(k + 1) / (double)(cfg->trail_length + 1);
+            size_t s = (size_t)(age * (double)n_sym);
+            Color c = orig_mix(fin, bg, age);
+            orig_look(ctx, tid, st->trail_symbols[s < n_sym ? s : n_sym - 1], &c, NULL);
+        }
+        orig_place(ctx, tid, arc_point(st, ch, i, pk, curve ? curve + 2 * (k + 1) : NULL));
     }
 }
 
@@ -189,8 +218,8 @@ static const char *comet_next_frame(Effect *self, EngineCtx *ctx) {
             continue;
         }
         if (since < st->config.flight_frames) {
-            st->state[i] = 1;
             fly(ctx, st, i, f);
+            st->state[i] = 1;
         } else {
             if (st->state[i] == 1 || st->state[i] == 0) {
                 hide_trail(ctx, st, i);
@@ -209,6 +238,7 @@ static void comet_destroy(Effect *self) {
         return;
     }
     orig_cast_free(&st->cast);
+    free(st->flight);
     free(st->launch);
     free(st->lift);
     free(st->trail);

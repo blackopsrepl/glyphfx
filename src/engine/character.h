@@ -19,7 +19,9 @@ typedef struct {
     uint32_t character_id;  // Python-compatible allocation id; ordering key
     const char *input_symbol;  // interned (strtab), process lifetime
     Coord input_coord;
+    // Place the motion cursor next to the active scene, not its name map.
     Motion motion;
+    Animation animation;
     bool is_visible;
     bool has_input_fg_seq;
     char *input_ansi_fg_sequence;  // owned
@@ -28,7 +30,6 @@ typedef struct {
     int64_t layer;
     bool is_fill_character;
     bool uses_input_preexisting_colors;
-    Animation animation;
     EventHandler event_handler;
     CharId *links;  // ascending by id, owned
     size_t links_len;

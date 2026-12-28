@@ -888,7 +888,12 @@ const char *animation_new_scene(Animation *anim, bool is_looping, bool has_sync,
     if (scene_id == NULL || scene_id[0] == '\0') {
         size_t current_id = om_len(&anim->scenes);
         for (;;) {
-            snprintf(auto_id, sizeof(auto_id), "%zu", current_id);
+            if (current_id < 10) {
+                auto_id[0] = (char)('0' + current_id);
+                auto_id[1] = 0;
+            } else {
+                snprintf(auto_id, sizeof(auto_id), "%zu", current_id);
+            }
             if (!om_contains(&anim->scenes, auto_id)) {
                 break;
             }
