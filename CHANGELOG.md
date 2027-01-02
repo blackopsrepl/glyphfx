@@ -2,6 +2,24 @@
 
 All notable changes to glyphfx are documented here. This file is generated from conventional commits by csemver; do not edit by hand.
 
+## [0.9.0](https://github.com/blackopsrepl/glyphfx/compare/v0.8.0...v0.9.0) (2027-01-02)
+
+
+### Features
+
+* **engine:** stream changed terminal cells and pipeline unpaced output ([ef37b4b](https://github.com/blackopsrepl/glyphfx/commit/ef37b4b5374db629a090e79e759ba0934bd1d9fd))
+
+
+### Performance
+
+* **gate:** tighten instruction limits for all 43 effects ([8ccecd3](https://github.com/blackopsrepl/glyphfx/commit/8ccecd34692b2f352062c70e45ce437b1b3585c7))
+
+
+### Documentation
+
+* **benchmarks:** compare all 37 effects on a terminal and redirected output ([5f2e55e](https://github.com/blackopsrepl/glyphfx/commit/5f2e55ef607173c21995ac7288bf7860c7a12eba))
+
+
 ## [0.8.0](https://github.com/blackopsrepl/glyphfx/compare/v0.7.0...v0.8.0) (2026-12-28)
 
 
