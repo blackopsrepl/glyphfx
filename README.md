@@ -17,40 +17,19 @@ git log --oneline -10 | glyphfx matrix
   <img src="docs/effects/hero.gif" width="588" alt="the wipe effect resolving the glyphfx banner">
 </p>
 
-## Why C
+## How it works
 
-The effects are a shell toy that lives in a prompt pipeline, so startup and
-throughput matter. glyphfx links nothing but libc and libm — no interpreter, no
-import step, no third-party libraries — and starts in well under a millisecond.
+Characters that move together share a clock. In `waves`, each group starts at
+a different time and reads the same sequence of colours. In `binarypath`, one
+moving head records the route for the bits that follow it.
 
-The tempting alternative is hand-written assembly. ttfx tried it: an x86-64
-engine landed in [omacom/ttfx#35](https://github.com/omacom/ttfx/pull/35) and was
-removed again in [7444eea](https://github.com/omacom/ttfx/commit/7444eea), which
-states that ttfx's portable Rust engine (`fx`) matches or beats it on every
-effect; in the matrix below fx is faster on 36 of the 37 effects and asm on the other one. fx is the fastest port that ships, and glyphfx draws the
-same conclusion:
+On a POSIX terminal, glyphfx normally writes just the cells that changed.
+Pipes and files receive complete frames. With pacing disabled, glyphfx can
+format and write frames on a second thread while the effect advances. Set
+`GLYPHFX_THREADS=1` to keep that work on the calling thread.
 
-- **The gains are algorithmic, not instruction-level.** fx credits
-  structure-of-arrays character storage, interned visuals, an incremental cell
-  grid, skipped idle ticks and batched writes for its speed — all expressible in
-  C. fx is glyphfx's performance target, chased by transcribing that design into
-  portable C rather than re-deriving it.
-- **Assembly ties the fast path to one ISA.** The ttfx assembly engine needed
-  NASM and per-tier x86-64 builds; everywhere else it declined and ran the old
-  code. Portable C is the same program on every CPU.
-- **A byte-exact target makes a second implementation a liability.** Every
-  effect must reproduce ttfx bit for bit, including banker's rounding and libm
-  results; a hand-tuned assembly engine doubles the surface where the two can
-  silently diverge.
-
-> **Why not assembly?** There is no frame budget to win. glyphfx paces itself at
-> 60 fps and hands one batched frame to the terminal per tick; the
-> thousands-of-fps figures are a benchmark, not the product. Data layout and
-> skipped work are what make the benchmark faster, and that is portable C work.
-
-The result builds anywhere with a C compiler, starts in about 0.3 ms, and
-renders every effect at thousands to tens of thousands of frames per second
-with pacing disabled.
+[Compare all 37 shared effects against ttfx](#benchmarks) or browse the
+[six glyphfx originals](#glyphfx-originals).
 
 ## The effects
 
@@ -96,54 +75,109 @@ final-frame check instead. Details in [docs/ORIGINALS.md](docs/ORIGINALS.md).
 
 ## Benchmarks
 
-Startup is under a millisecond (about 0.3 ms for `glyphfx --version`). The full
-37-effect matrix against ttfx's engines: `fx`, the fastest port and glyphfx's
-target; the removed assembly engine, for the record; and the Rust 0.3.3 engine
-that is glyphfx's byte-parity oracle:
+glyphfx finished ahead of ttfx’s **fx** engine on **37/37** effects on a pseudo-terminal and **37/37** with output redirected to `/dev/null`. The geometric mean speedups were **2.18×** and **1.71×**, respectively.
 
-Best-of-N total run time at 200&times;50 with pacing disabled (`--frame-rate 0`), seed 1, on `x86_64:12th Gen Intel(R) Core(TM) i5-12400`. Speedups above 1.00&times; mean glyphfx is faster.
+`x86_64:12th Gen Intel(R) Core(TM) i5-12400` · best-of-5 ms, 200x50, seed 1. Times are wall-clock milliseconds for the whole animation, including process startup. Speedup is fx time divided by glyphfx time. Both use their default thread settings.
 
-| effect | glyphfx | ttfx (fx) | vs fx | ttfx (asm) | vs asm | ttfx (Rust) | vs Rust |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| beams | 74.3 ms | 18.7 ms | **0.25&times;** | 25.6 ms | **0.34&times;** | 320.8 ms | 4.32&times; |
-| binarypath | 774.9 ms | 166.9 ms | **0.22&times;** | 355.4 ms | **0.46&times;** | 1512.1 ms | 1.95&times; |
-| blackhole | 296.0 ms | 98.3 ms | **0.33&times;** | 116.6 ms | **0.39&times;** | 784.1 ms | 2.65&times; |
-| bouncyballs | 121.9 ms | 50.8 ms | **0.42&times;** | 64.3 ms | **0.53&times;** | 527.5 ms | 4.33&times; |
-| bubbles | 209.6 ms | 73.9 ms | **0.35&times;** | 94.2 ms | **0.45&times;** | 799.7 ms | 3.82&times; |
-| burn | 79.8 ms | 34.3 ms | **0.43&times;** | 52.7 ms | **0.66&times;** | 598.9 ms | 7.51&times; |
-| colorshift | 80.4 ms | 36.7 ms | **0.46&times;** | 33.1 ms | **0.41&times;** | 644.1 ms | 8.01&times; |
-| crumble | 203.3 ms | 81.2 ms | **0.40&times;** | 107.7 ms | **0.53&times;** | 493.0 ms | 2.42&times; |
-| decrypt | 86.4 ms | 27.4 ms | **0.32&times;** | 33.5 ms | **0.39&times;** | 711.5 ms | 8.23&times; |
-| errorcorrect | 49.5 ms | 29.1 ms | **0.59&times;** | 40.6 ms | **0.82&times;** | 539.9 ms | 10.91&times; |
-| expand | 82.4 ms | 30.3 ms | **0.37&times;** | 34.6 ms | **0.42&times;** | 194.9 ms | 2.37&times; |
-| fireworks | 309.0 ms | 108.3 ms | **0.35&times;** | 126.6 ms | **0.41&times;** | 603.5 ms | 1.95&times; |
-| highlight | 17.5 ms | 5.2 ms | **0.30&times;** | 7.1 ms | **0.41&times;** | 69.8 ms | 3.99&times; |
-| laseretch | 151.1 ms | 102.9 ms | **0.68&times;** | 105.3 ms | **0.70&times;** | 912.8 ms | 6.04&times; |
-| matrix | 91.6 ms | 50.6 ms | **0.55&times;** | 56.7 ms | **0.62&times;** | 260.9 ms | 2.85&times; |
-| middleout | 71.1 ms | 16.5 ms | **0.23&times;** | 20.0 ms | **0.28&times;** | 142.2 ms | 2.00&times; |
-| orbittingvolley | 65.9 ms | 26.3 ms | **0.40&times;** | 32.6 ms | **0.49&times;** | 105.7 ms | 1.60&times; |
-| overflow | 79.8 ms | 22.8 ms | **0.29&times;** | 23.3 ms | **0.29&times;** | 156.8 ms | 1.96&times; |
-| pour | 72.3 ms | 31.4 ms | **0.43&times;** | 37.6 ms | **0.52&times;** | 394.0 ms | 5.45&times; |
-| print | 36.5 ms | 13.0 ms | **0.36&times;** | 14.7 ms | **0.40&times;** | 566.6 ms | 15.52&times; |
-| rain | 92.5 ms | 34.2 ms | **0.37&times;** | 44.7 ms | **0.48&times;** | 306.1 ms | 3.31&times; |
-| randomsequence | 18.3 ms | 6.2 ms | **0.34&times;** | 8.2 ms | **0.45&times;** | 74.4 ms | 4.07&times; |
-| rings | 785.7 ms | 156.4 ms | **0.20&times;** | 201.8 ms | **0.26&times;** | 926.7 ms | 1.18&times; |
-| scattered | 127.8 ms | 42.0 ms | **0.33&times;** | 49.4 ms | **0.39&times;** | 239.8 ms | 1.88&times; |
-| slice | 57.5 ms | 15.9 ms | **0.28&times;** | 18.7 ms | **0.33&times;** | 107.3 ms | 1.87&times; |
-| slide | 67.6 ms | 24.7 ms | **0.37&times;** | 29.1 ms | **0.43&times;** | 132.3 ms | 1.96&times; |
-| smoke | 41.4 ms | 13.6 ms | **0.33&times;** | 21.7 ms | **0.52&times;** | 279.3 ms | 6.75&times; |
-| spotlights | 201.0 ms | 49.0 ms | **0.24&times;** | 49.1 ms | **0.24&times;** | 437.7 ms | 2.18&times; |
-| spray | 115.0 ms | 47.7 ms | **0.41&times;** | 55.2 ms | **0.48&times;** | 221.6 ms | 1.93&times; |
-| swarm | 735.7 ms | 167.8 ms | **0.23&times;** | 194.4 ms | **0.26&times;** | 1044.8 ms | 1.42&times; |
-| sweep | 19.9 ms | 7.5 ms | **0.38&times;** | 10.5 ms | **0.53&times;** | 104.2 ms | 5.24&times; |
-| synthgrid | 35.2 ms | 10.6 ms | **0.30&times;** | 12.8 ms | **0.36&times;** | 170.7 ms | 4.85&times; |
-| thunderstorm | 52.1 ms | 26.6 ms | **0.51&times;** | 36.4 ms | **0.70&times;** | 522.6 ms | 10.03&times; |
-| unstable | 178.9 ms | 49.8 ms | **0.28&times;** | 59.3 ms | **0.33&times;** | 309.4 ms | 1.73&times; |
-| vhstape | 155.7 ms | 42.9 ms | **0.28&times;** | 57.9 ms | **0.37&times;** | 532.9 ms | 3.42&times; |
-| waves | 84.9 ms | 32.1 ms | **0.38&times;** | 36.9 ms | **0.43&times;** | 902.4 ms | 10.63&times; |
-| wipe | 18.5 ms | 5.3 ms | **0.29&times;** | 7.1 ms | **0.38&times;** | 66.5 ms | 3.59&times; |
+The PTY test drains a pseudo-terminal without drawing pixels. The redirected test writes complete frames, so it still measures formatting and output. Both use the same 190×46 text, a virtual clock and `--frame-rate 0`. The six originals have no ttfx counterpart and are excluded.
 
-Reproduce with `python3 tools/tests/matrix.py` (`GLYPHFX_TTFX_FX` names a ttfx >= 0.5 binary for the fx column, `GLYPHFX_TTFX_ASM` a build of ttfx 73c7a44 for the asm column), and `make perf` to gate against regression.
+| Effect | glyphfx PTY | fx PTY | Speedup | glyphfx redirected | fx redirected | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| beams | 57.509 | 103.964 | 1.81× | 9.512 | 11.663 | 1.23× |
+| binarypath | 446.645 | 712.735 | 1.60× | 31.982 | 84.817 | 2.65× |
+| blackhole | 106.635 | 208.463 | 1.95× | 54.113 | 74.697 | 1.38× |
+| bouncyballs | 136.488 | 406.977 | 2.98× | 27.722 | 32.840 | 1.18× |
+| bubbles | 191.367 | 600.576 | 3.14× | 32.165 | 41.635 | 1.29× |
+| burn | 89.744 | 222.980 | 2.48× | 15.058 | 18.862 | 1.25× |
+| colorshift | 170.673 | 237.970 | 1.39× | 17.352 | 27.930 | 1.61× |
+| crumble | 126.143 | 207.769 | 1.65× | 35.513 | 58.402 | 1.64× |
+| decrypt | 90.426 | 281.289 | 3.11× | 13.546 | 25.939 | 1.91× |
+| errorcorrect | 63.834 | 274.388 | 4.30× | 16.035 | 21.362 | 1.33× |
+| expand | 20.490 | 43.809 | 2.14× | 9.752 | 24.175 | 2.48× |
+| fireworks | 111.604 | 203.275 | 1.82× | 36.095 | 81.120 | 2.25× |
+| highlight | 7.680 | 15.675 | 2.04× | 2.669 | 4.642 | 1.74× |
+| laseretch | 196.563 | 702.390 | 3.57× | 35.593 | 43.885 | 1.23× |
+| matrix | 53.369 | 158.845 | 2.98× | 31.557 | 38.857 | 1.23× |
+| middleout | 10.308 | 22.182 | 2.15× | 6.292 | 15.126 | 2.40× |
+| orbittingvolley | 61.603 | 120.371 | 1.95× | 10.667 | 15.021 | 1.41× |
+| overflow | 65.524 | 112.995 | 1.72× | 4.226 | 18.511 | 4.38× |
+| pour | 85.858 | 303.812 | 3.54× | 17.370 | 19.869 | 1.14× |
+| print | 33.706 | 303.904 | 9.02× | 9.822 | 13.881 | 1.41× |
+| rain | 78.743 | 233.799 | 2.97× | 19.224 | 22.204 | 1.16× |
+| randomsequence | 11.831 | 26.528 | 2.24× | 4.188 | 5.028 | 1.20× |
+| rings | 155.647 | 257.304 | 1.65× | 50.294 | 123.026 | 2.45× |
+| scattered | 71.165 | 119.032 | 1.67× | 10.132 | 29.832 | 2.94× |
+| slice | 18.232 | 37.672 | 2.07× | 4.991 | 13.023 | 2.61× |
+| slide | 46.384 | 81.575 | 1.76× | 8.414 | 16.752 | 1.99× |
+| smoke | 43.035 | 71.746 | 1.67× | 8.230 | 9.624 | 1.17× |
+| spotlights | 57.130 | 97.397 | 1.70× | 32.986 | 46.765 | 1.42× |
+| spray | 74.815 | 116.067 | 1.55× | 26.540 | 34.379 | 1.30× |
+| swarm | 213.885 | 463.909 | 2.17× | 62.304 | 129.398 | 2.08× |
+| sweep | 14.869 | 28.416 | 1.91× | 4.369 | 7.648 | 1.75× |
+| synthgrid | 25.828 | 60.511 | 2.34× | 5.864 | 11.315 | 1.93× |
+| thunderstorm | 45.770 | 101.531 | 2.22× | 10.987 | 23.655 | 2.15× |
+| unstable | 90.877 | 145.885 | 1.61× | 21.463 | 34.314 | 1.60× |
+| vhstape | 95.440 | 166.744 | 1.75× | 14.823 | 33.704 | 2.27× |
+| waves | 164.211 | 224.256 | 1.37× | 10.919 | 25.453 | 2.33× |
+| wipe | 13.003 | 22.343 | 1.72× | 3.484 | 4.812 | 1.38× |
+
+<details><summary>Single-thread timings on one CPU, including earlier ttfx engines</summary>
+
+Same workload, pinned to one logical CPU with output sent to `/dev/null`. Times in ms.
+
+| Effect | glyphfx | fx | x86-64 assembly | Rust 0.3.3 |
+|---|---:|---:|---:|---:|
+| beams | 12.168 | 21.198 | 28.241 | 336.260 |
+| binarypath | 53.476 | 169.638 | 370.043 | 1672.464 |
+| blackhole | 99.292 | 143.125 | 163.419 | 1109.576 |
+| bouncyballs | 50.136 | 51.525 | 64.885 | 537.734 |
+| bubbles | 66.604 | 73.881 | 94.515 | 797.091 |
+| burn | 21.337 | 32.315 | 49.255 | 564.763 |
+| colorshift | 18.425 | 38.885 | 34.087 | 670.775 |
+| crumble | 48.481 | 83.918 | 105.513 | 488.569 |
+| decrypt | 16.581 | 31.390 | 35.042 | 751.272 |
+| errorcorrect | 20.991 | 32.286 | 40.946 | 542.181 |
+| expand | 11.096 | 33.248 | 36.020 | 205.726 |
+| fireworks | 50.417 | 114.647 | 134.560 | 582.449 |
+| highlight | 3.285 | 5.775 | 7.306 | 70.222 |
+| laseretch | 61.885 | 79.802 | 107.041 | 917.050 |
+| matrix | 42.552 | 50.520 | 57.361 | 278.823 |
+| middleout | 7.060 | 17.339 | 20.640 | 141.727 |
+| orbittingvolley | 19.333 | 28.797 | 32.741 | 104.068 |
+| overflow | 5.104 | 23.137 | 23.605 | 162.045 |
+| pour | 29.631 | 32.110 | 38.220 | 392.857 |
+| print | 10.397 | 13.373 | 14.907 | 577.499 |
+| rain | 32.201 | 36.931 | 46.199 | 307.792 |
+| randomsequence | 5.093 | 7.264 | 7.336 | 79.017 |
+| rings | 63.832 | 156.875 | 196.698 | 902.828 |
+| scattered | 13.648 | 43.125 | 50.806 | 255.694 |
+| slice | 6.313 | 16.423 | 19.237 | 108.165 |
+| slide | 10.589 | 24.633 | 28.834 | 129.796 |
+| smoke | 9.305 | 16.040 | 20.218 | 285.528 |
+| spotlights | 38.374 | 51.614 | 55.802 | 424.750 |
+| spray | 33.976 | 48.276 | 56.432 | 217.123 |
+| swarm | 91.733 | 179.424 | 209.351 | 1050.196 |
+| sweep | 4.951 | 9.462 | 10.277 | 102.667 |
+| synthgrid | 7.553 | 13.386 | 13.265 | 191.259 |
+| thunderstorm | 14.298 | 27.984 | 35.983 | 545.425 |
+| unstable | 25.387 | 54.631 | 62.553 | 330.117 |
+| vhstape | 17.746 | 48.062 | 62.963 | 559.593 |
+| waves | 13.006 | 29.239 | 35.568 | 924.501 |
+| wipe | 6.403 | 8.687 | 9.896 | 110.500 |
+
+</details>
+
+[Raw measurements](docs/benchmarks/matrix.tsv) · [Benchmark script](tools/tests/matrix.py)
+
+To reproduce on x86-64 Linux with Python 3.11+ and `taskset`, run `make` and `tools/parity/fetch_reference.sh` for glyphfx and ttfx 0.3.3. Build two more [ttfx](https://github.com/omacom/ttfx) checkouts with `cargo build --locked --release`: [14ed274](https://github.com/omacom/ttfx/commit/14ed2742596f0056b13e25d14a83ea851adc2294) for fx (0.5.1) and [73c7a44](https://github.com/omacom/ttfx/commit/73c7a44898a9954284c4ed7de0fe7225fa737e81) for assembly (requires NASM). Then run:
+
+```sh
+export GLYPHFX_TTFX=reference/target/release/ttfx
+export GLYPHFX_TTFX_FX=/path/to/fx/target/release/ttfx
+export GLYPHFX_TTFX_ASM=/path/to/asm/target/release/ttfx
+python3 tools/tests/matrix.py
+python3 tools/demo/gen_readme.py
+```
 
 ## Usage
 
@@ -169,7 +203,8 @@ is plain text, one option per line. A pipe with nothing in it still prints
 
 ## Building
 
-libc and libm only.
+Use a C17 compiler, Make and Python 3 for code generation. The POSIX build
+uses libc, libm and POSIX threads.
 
 ```sh
 make            # build/glyphfx
@@ -181,15 +216,16 @@ make static     # static link (build/glyphfx-static)
 
 ## Fidelity
 
-Given the same input, options, and seed, glyphfx produces byte-identical frames
-and a byte-identical terminal stream to ttfx, verified mechanically against the
-ttfx binary rather than by eye:
+The parity suite compares complete frame streams byte for byte with ttfx 0.3.3
+for the same input, options and seed. On a terminal, different escape sequences
+can draw the same frame. The PTY suite compares successive screens, including
+character styles, and checks the final cursor state.
 
 ```sh
 make parity     # M0 input/canvas/anchoring option matrix
 make effects    # every effect's frame stream across seeds and configs
 tools/tests/cli_corpus.sh    # exit codes and stdout/stderr routing
-tools/tests/tty_compare.py   # the full pty prep+frames+teardown stream
+tools/tests/tty_compare.py   # PTY screens, styles and final cursor state
 tools/tests/tty_signals.py   # SIGINT/SIGTERM/close/resize behavior
 ```
 
@@ -208,8 +244,8 @@ set. A single effect runs with `tools/parity/run_effects.sh <effect>`.
 
 ## Scope
 
-Linux and macOS. Byte-exact comparison is pinned to Linux/glibc; builds and the
-unit tests also run on macOS.
+CI runs byte comparisons on Linux/glibc and builds and tests on macOS.
+Windows uses the single-threaded, full-frame output path.
 
 ## Project facts
 
@@ -220,21 +256,20 @@ repository carry provenance rather than living in chat. Read it with the
 `nisaba` CLI:
 
 ```sh
-nisaba repo_facts.db canon project.release.latest    # current value of one key
+nisaba repo_facts.db canon project.release.latest    # last recorded value of this key
 nisaba repo_facts.db scan perf                        # everything under a prefix
 nisaba repo_facts.db history perf.milestone.v1_0_0    # how a claim changed
 ```
 
-The log is the source of truth; `repo_facts.db.idx`, if present, is a disposable
+For current releases, see the [changelog](CHANGELOG.md). The log is historical; `repo_facts.db.idx`, if present, is a disposable
 index cache and is not committed.
 
 ## Credit
 
-glyphfx is a C port of [ttfx](https://github.com/omacom/ttfx), which is a Rust
-port of [TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects)
-by ChrisBuilds. The effect set, the animation engine, and the command-line
-interface are TerminalTextEffects' design; ttfx is the reference glyphfx
-matches byte for byte.
+The original 37 effects and command-line conventions come from
+[TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects)
+by ChrisBuilds. [ttfx](https://github.com/omacom/ttfx) defines the behaviour
+glyphfx tests for those effects.
 
 ## License
 

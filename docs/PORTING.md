@@ -1,11 +1,11 @@
-# Porting an effect to C
+# Implementing a ttfx-compatible effect
 
-glyphfx is a byte-exact parity port of ttfx. Each effect is one C file plus a
-header, a registry entry, and parity cases. The reference is
-`reference/src/effects/<name>.rs`; the target is parity with the oracle binary.
+Each effect has a C file, a header, a registry entry and parity cases. Check
+`reference/src/effects/<name>.rs` for behaviour and compare the resulting
+frames against the ttfx binary.
 
-This guide covers the ported set only. Effects glyphfx ships without a ttfx
-counterpart (`bannerwave`, `burnout`, `comet`, `copper`, `rotozoom`, `stack`) have no oracle and no
+This guide covers the 37 shared effects. Effects without a ttfx counterpart
+(`bannerwave`, `burnout`, `comet`, `copper`, `rotozoom`, `stack`) have no oracle and no
 parity cases; they follow [ORIGINALS.md](ORIGINALS.md).
 
 ## Definition of done
@@ -47,7 +47,7 @@ Effect *<name>_make(const void *cfg);
 typedef struct { <Name>Config config; /* ... */ } <Name>;
 
 static int <name>_build(Effect *self, EngineCtx *ctx);        /* 0 ok, -1 error */
-static char *<name>_next_frame(Effect *self, EngineCtx *ctx); /* malloc'd or NULL */
+static const char *<name>_next_frame(Effect *self, EngineCtx *ctx); /* borrowed or NULL */
 static void <name>_destroy(Effect *self);
 static void <name>_callback(Effect *self, EngineCtx *ctx, CharId ch, const EffectCallback *cb); /* if any */
 
@@ -144,6 +144,21 @@ EF_FLOAT_RANGE EF_CUSTOM`
    playback state only through the engine and `scene_*` calls, which end a
    doze first. Before writing a `Scene` field directly (`is_looping`,
    `has_ease`, `has_sync`, ...), call `scene_wake(scene)`.
+
+## Painting groups
+
+When cells share a timeline, store their start times and reuse the same
+sequence of looks. See `waves.c` for staggered groups and `slice.c` for moving
+rows. Call `terminal_take_grid` before painting directly. The effect then owns
+the entire grid: clear vacated cells and preserve painter order at overlaps.
+Use `terminal_paint` or `terminal_paint_row` so the renderer sees the changes.
+Return `engine_frame(ctx)` for each tick, even when it returns an empty string
+for row output. Only `NULL` ends the effect.
+
+Check redirected output with `make effects` and terminal screens with
+`python3 tools/tests/tty_compare.py`. Exercise both default threading and
+`GLYPHFX_THREADS=1`. Run `make perf` to check frame counts, digests and
+instruction limits for all 43 effects.
 
 ## Parity cases
 

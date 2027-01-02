@@ -4,6 +4,7 @@
 Run after tools/demo/render_effects.py so the GIFs referenced here exist.
 """
 import os
+from statistics import geometric_mean
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -59,73 +60,53 @@ ORIGINALS = [
 ]
 
 
-def load_matrix():
-    """The matrix recorded by tools/tests/matrix.py: (machine, rows)."""
-    path = os.path.join(ROOT, "docs/benchmarks/matrix.tsv")
-    machine = ""
-    rows = []
-    if not os.path.exists(path):
-        return machine, rows
-    for line in open(path):
-        if line.startswith("# machine "):
-            machine = line.strip()[len("# machine "):]
-        elif line.startswith("#") or not line.strip():
-            continue
-        parts = line.rstrip("\n").split("\t")
-        if len(parts) == 4:
-            parts.append("nan")  # recorded before the fx column existed
-        if len(parts) != 5:
-            continue
-        name, g, r, s, x = parts
-        rows.append((name, float(g), float(r), float(s), float(x)))
-    return machine, rows
-
-
-def fx_vs_asm():
-    """How the fx and asm columns of the recorded matrix compare."""
-    _, rows = load_matrix()
-    pairs = [(s, x) for _, _, _, s, x in rows if s == s and x == x and s > 0 and x > 0]
-    if not pairs:
-        return "no recorded run compares them here"
-    faster = sum(x < s for s, x in pairs)
-    rest = len(pairs) - faster
-    if rest == 0:
-        return f"in the matrix below fx is faster on all {len(pairs)} effects"
-    tail = "the other one" if rest == 1 else f"the other {rest}"
-    return (f"in the matrix below fx is faster on {faster} of the {len(pairs)} "
-            f"effects and asm on {tail}")
-
-
 def matrix_table():
-    """Render the full performance matrix recorded by tools/tests/matrix.py."""
-    machine, rows = load_matrix()
-    if not rows:
-        return "_No matrix recorded; run `python3 tools/tests/matrix.py`._"
-    out = [
-        f"Best-of-N total run time at 200&times;50 with pacing disabled "
-        f"(`--frame-rate 0`), seed 1, on `{machine}`. "
-        "Speedups above 1.00&times; mean glyphfx is faster.",
-        "",
-        "| effect | glyphfx | ttfx (fx) | vs fx | ttfx (asm) | vs asm | ttfx (Rust) | vs Rust |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
-    ]
-
-    def col(v, g):
-        if v == v and v > 0:  # not NaN
-            return f"{v:.1f} ms", (f"**{v / g:.2f}&times;**" if g else "n/a")
-        return "-", "-"
-
-    for name, g, r, s, x in rows:
-        fx, vs_x = col(x, g)
-        asm, vs_s = col(s, g)
-        vs_r = f"{r / g:.2f}&times;" if g else "n/a"
-        out.append(f"| {name} | {g:.1f} ms | {fx} | {vs_x} | {asm} | {vs_s} | {r:.1f} ms | {vs_r} |")
-    out.append("")
-    out.append("Reproduce with `python3 tools/tests/matrix.py` "
-               "(`GLYPHFX_TTFX_FX` names a ttfx >= 0.5 binary for the fx column, "
-               "`GLYPHFX_TTFX_ASM` a build of ttfx 73c7a44 for the asm column), "
-               "and `make perf` to gate against regression.")
-    return "\n".join(out)
+    """Keep every claim tied to the same complete run."""
+    with open(os.path.join(ROOT, "docs/benchmarks/matrix.tsv")) as f:
+        machine = next(f).removeprefix("# machine ").strip()
+        conditions = next(f).removeprefix("# ").strip()
+        columns = next(f).split()
+        rows = [line.split() for line in f if line.strip()]
+    if columns != "# effect glyphfx_1 rust_1 asm_1 fx_1 glyphfx_pty fx_pty glyphfx_null fx_null".split():
+        raise ValueError("unexpected benchmark columns")
+    if [row[0] for row in rows] != [name for name, _ in EFFECTS]:
+        raise ValueError("matrix must cover each shared effect in order")
+    pty, null, main, single = [], [], [], []
+    for name, *times in rows:
+        g, rust, asm, fx, gt, ft, gn, fn = map(float, times)
+        if not all(0 < float(t) < float("inf") for t in times):
+            raise ValueError(f"invalid timing for {name}")
+        pty.append(ft / gt)
+        null.append(fn / gn)
+        main.append(f"| {name} | {gt:.3f} | {ft:.3f} | {ft/gt:.2f}× | {gn:.3f} | {fn:.3f} | {fn/gn:.2f}× |")
+        single.append(f"| {name} | {g:.3f} | {fx:.3f} | {asm:.3f} | {rust:.3f} |")
+    return "\n".join([
+        f"glyphfx finished ahead of ttfx’s **fx** engine on **{sum(r > 1 for r in pty)}/{len(rows)}** effects "
+        f"on a pseudo-terminal and **{sum(r > 1 for r in null)}/{len(rows)}** with output redirected to `/dev/null`. "
+        f"The geometric mean speedups were **{geometric_mean(pty):.2f}×** and **{geometric_mean(null):.2f}×**, respectively.",
+        "", f"`{machine}` · {conditions}. Times are wall-clock milliseconds for the whole animation, "
+        "including process startup. Speedup is fx time divided by glyphfx time. Both use their default thread settings.",
+        "", "The PTY test drains a pseudo-terminal without drawing pixels. The redirected test writes "
+        "complete frames, so it still measures formatting and output. Both use the same 190×46 text, "
+        "a virtual clock and `--frame-rate 0`. The six originals have no ttfx counterpart and are excluded.", "",
+        "| Effect | glyphfx PTY | fx PTY | Speedup | glyphfx redirected | fx redirected | Speedup |",
+        "|---|---:|---:|---:|---:|---:|---:|", *main, "",
+        "<details><summary>Single-thread timings on one CPU, including earlier ttfx engines</summary>", "",
+        "Same workload, pinned to one logical CPU with output sent to `/dev/null`. Times in ms.", "",
+        "| Effect | glyphfx | fx | x86-64 assembly | Rust 0.3.3 |", "|---|---:|---:|---:|---:|", *single,
+        "", "</details>", "",
+        "[Raw measurements](docs/benchmarks/matrix.tsv) · [Benchmark script](tools/tests/matrix.py)", "",
+        "To reproduce on x86-64 Linux with Python 3.11+ and `taskset`, run `make` and "
+        "`tools/parity/fetch_reference.sh` for glyphfx and ttfx 0.3.3. Build two more "
+        "[ttfx](https://github.com/omacom/ttfx) checkouts with `cargo build --locked --release`: "
+        "[14ed274](https://github.com/omacom/ttfx/commit/14ed2742596f0056b13e25d14a83ea851adc2294) "
+        "for fx (0.5.1) and [73c7a44](https://github.com/omacom/ttfx/commit/73c7a44898a9954284c4ed7de0fe7225fa737e81) "
+        "for assembly (requires NASM). Then run:", "", "```sh",
+        "export GLYPHFX_TTFX=reference/target/release/ttfx",
+        "export GLYPHFX_TTFX_FX=/path/to/fx/target/release/ttfx",
+        "export GLYPHFX_TTFX_ASM=/path/to/asm/target/release/ttfx",
+        "python3 tools/tests/matrix.py", "python3 tools/demo/gen_readme.py", "```",
+    ])
 
 
 def effects_table(effects=EFFECTS):
@@ -159,40 +140,19 @@ git log --oneline -10 | glyphfx matrix
   <img src="docs/effects/hero.gif" width="588" alt="the wipe effect resolving the glyphfx banner">
 </p>
 
-## Why C
+## How it works
 
-The effects are a shell toy that lives in a prompt pipeline, so startup and
-throughput matter. glyphfx links nothing but libc and libm — no interpreter, no
-import step, no third-party libraries — and starts in well under a millisecond.
+Characters that move together share a clock. In `waves`, each group starts at
+a different time and reads the same sequence of colours. In `binarypath`, one
+moving head records the route for the bits that follow it.
 
-The tempting alternative is hand-written assembly. ttfx tried it: an x86-64
-engine landed in [omacom/ttfx#35](https://github.com/omacom/ttfx/pull/35) and was
-removed again in [7444eea](https://github.com/omacom/ttfx/commit/7444eea), which
-states that ttfx's portable Rust engine (`fx`) matches or beats it on every
-effect; {fx_vs_asm()}. fx is the fastest port that ships, and glyphfx draws the
-same conclusion:
+On a POSIX terminal, glyphfx normally writes just the cells that changed.
+Pipes and files receive complete frames. With pacing disabled, glyphfx can
+format and write frames on a second thread while the effect advances. Set
+`GLYPHFX_THREADS=1` to keep that work on the calling thread.
 
-- **The gains are algorithmic, not instruction-level.** fx credits
-  structure-of-arrays character storage, interned visuals, an incremental cell
-  grid, skipped idle ticks and batched writes for its speed — all expressible in
-  C. fx is glyphfx's performance target, chased by transcribing that design into
-  portable C rather than re-deriving it.
-- **Assembly ties the fast path to one ISA.** The ttfx assembly engine needed
-  NASM and per-tier x86-64 builds; everywhere else it declined and ran the old
-  code. Portable C is the same program on every CPU.
-- **A byte-exact target makes a second implementation a liability.** Every
-  effect must reproduce ttfx bit for bit, including banker's rounding and libm
-  results; a hand-tuned assembly engine doubles the surface where the two can
-  silently diverge.
-
-> **Why not assembly?** There is no frame budget to win. glyphfx paces itself at
-> 60 fps and hands one batched frame to the terminal per tick; the
-> thousands-of-fps figures are a benchmark, not the product. Data layout and
-> skipped work are what make the benchmark faster, and that is portable C work.
-
-The result builds anywhere with a C compiler, starts in about 0.3 ms, and
-renders every effect at thousands to tens of thousands of frames per second
-with pacing disabled.
+[Compare all 37 shared effects against ttfx](#benchmarks) or browse the
+[six glyphfx originals](#glyphfx-originals).
 
 ## The effects
 
@@ -217,11 +177,6 @@ final-frame check instead. Details in [docs/ORIGINALS.md](docs/ORIGINALS.md).
 {effects_table(ORIGINALS)}
 
 ## Benchmarks
-
-Startup is under a millisecond (about 0.3 ms for `glyphfx --version`). The full
-37-effect matrix against ttfx's engines: `fx`, the fastest port and glyphfx's
-target; the removed assembly engine, for the record; and the Rust 0.3.3 engine
-that is glyphfx's byte-parity oracle:
 
 {matrix_table()}
 
@@ -249,7 +204,8 @@ is plain text, one option per line. A pipe with nothing in it still prints
 
 ## Building
 
-libc and libm only.
+Use a C17 compiler, Make and Python 3 for code generation. The POSIX build
+uses libc, libm and POSIX threads.
 
 ```sh
 make            # build/glyphfx
@@ -261,15 +217,16 @@ make static     # static link (build/glyphfx-static)
 
 ## Fidelity
 
-Given the same input, options, and seed, glyphfx produces byte-identical frames
-and a byte-identical terminal stream to ttfx, verified mechanically against the
-ttfx binary rather than by eye:
+The parity suite compares complete frame streams byte for byte with ttfx 0.3.3
+for the same input, options and seed. On a terminal, different escape sequences
+can draw the same frame. The PTY suite compares successive screens, including
+character styles, and checks the final cursor state.
 
 ```sh
 make parity     # M0 input/canvas/anchoring option matrix
 make effects    # every effect's frame stream across seeds and configs
 tools/tests/cli_corpus.sh    # exit codes and stdout/stderr routing
-tools/tests/tty_compare.py   # the full pty prep+frames+teardown stream
+tools/tests/tty_compare.py   # PTY screens, styles and final cursor state
 tools/tests/tty_signals.py   # SIGINT/SIGTERM/close/resize behavior
 ```
 
@@ -288,8 +245,8 @@ set. A single effect runs with `tools/parity/run_effects.sh <effect>`.
 
 ## Scope
 
-Linux and macOS. Byte-exact comparison is pinned to Linux/glibc; builds and the
-unit tests also run on macOS.
+CI runs byte comparisons on Linux/glibc and builds and tests on macOS.
+Windows uses the single-threaded, full-frame output path.
 
 ## Project facts
 
@@ -300,21 +257,20 @@ repository carry provenance rather than living in chat. Read it with the
 `nisaba` CLI:
 
 ```sh
-nisaba repo_facts.db canon project.release.latest    # current value of one key
+nisaba repo_facts.db canon project.release.latest    # last recorded value of this key
 nisaba repo_facts.db scan perf                        # everything under a prefix
 nisaba repo_facts.db history perf.milestone.v1_0_0    # how a claim changed
 ```
 
-The log is the source of truth; `repo_facts.db.idx`, if present, is a disposable
+For current releases, see the [changelog](CHANGELOG.md). The log is historical; `repo_facts.db.idx`, if present, is a disposable
 index cache and is not committed.
 
 ## Credit
 
-glyphfx is a C port of [ttfx](https://github.com/omacom/ttfx), which is a Rust
-port of [TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects)
-by ChrisBuilds. The effect set, the animation engine, and the command-line
-interface are TerminalTextEffects' design; ttfx is the reference glyphfx
-matches byte for byte.
+The original 37 effects and command-line conventions come from
+[TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects)
+by ChrisBuilds. [ttfx](https://github.com/omacom/ttfx) defines the behaviour
+glyphfx tests for those effects.
 
 ## License
 

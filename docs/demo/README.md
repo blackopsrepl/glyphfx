@@ -1,13 +1,14 @@
 # GlyphFX demo videos
 
-Short narrated clips for [glyphfx](https://github.com/blackopsrepl/glyphfx), a
-pure-C17 parity port of [ttfx](https://github.com/omacom/ttfx). Recorded with
-`computer-use-sway` on a 1920x1080 Sway output; narration by edge-tts with
-burned-in subtitles.
+These recordings show an earlier build of [glyphfx](https://github.com/blackopsrepl/glyphfx).
+The timings and byte comparisons below describe that recording. See the
+[current benchmark matrix](../../README.md#benchmarks) and [parity checks](../../README.md#fidelity)
+for the current renderer, which sends changed cells to a terminal.
 
-glyphfx is the C port; **ttfx is the Rust reference**, and the effect design
-itself is [TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects)
-by ChrisBuilds. All credit for the effect set goes there.
+Recorded with `computer-use-sway` on a 1920×1080 Sway output, with edge-tts
+narration and burned-in subtitles. The shared effects originate in
+[TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects) by
+ChrisBuilds. The clips compare glyphfx with [ttfx](https://github.com/omacom/ttfx).
 
 ## Clips
 
@@ -99,20 +100,8 @@ Throughput (ms/frame, pacing disabled, best of 3):
 | blackhole | 0.027 | 0.029 | 1.1x |
 | matrix | 0.054 | 0.045 | 0.8x |
 
-Both engines render the same canvas in tens to hundreds of microseconds per
-frame; glyphfx leads on two of four here and is within measurement noise on the
-others. The large gains over the original Python TTE (not shown here) come from
-being a native binary at all.
-
-## Derived from this run
-
-- **Effect parity:** every recorded effect is byte-identical to ttfx on the same
-  input and seed. Full-animation sweeps across all 37 effects and several seeds
-  also pass (`make effects`).
-- **Portability:** no AVX-512 or hand-written assembly. Portable C17 keeps one
-  binary correct on x86-64 and ARM alike; see the README "Why not assembly" note.
-- **Runs on ordinary hardware:** the clips were captured on a normal Sway
-  desktop at 1080p; startup and frame rates are unaffected by terminal features.
+In these recordings glyphfx led on `slide` and `blackhole`, and ttfx led on
+`beams` and `matrix`.
 
 ## Inputs used
 

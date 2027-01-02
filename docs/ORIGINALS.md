@@ -1,8 +1,7 @@
 # glyphfx originals
 
-glyphfx is a byte-exact port of ttfx, and `docs/PORTING.md` governs the 37
-effects that make up that port. The originals are effects that glyphfx ships
-and ttfx does not. Four come from the SolverForge demoscene productions, where
+[The compatibility guide](PORTING.md) covers the 37 effects shared with ttfx.
+The other six are exclusive to glyphfx. Four come from the SolverForge demoscene productions, where
 they were first written as textmode demo effects; `rotozoom` and `stack` were
 written for glyphfx in the same spirit. All of them obey the same
 contract as every other effect: text goes in, an animation plays, and the
