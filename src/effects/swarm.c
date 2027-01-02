@@ -13,12 +13,14 @@
 #include "engine/character.h"
 #include "engine/ctx.h"
 #include "engine/motion.h"
+#include "engine/stage.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/geometry.h"
 #include "utils/graphics.h"
 #include "utils/ordmap.h"
 #include "utils/pycompat.h"
+#include "utils/strtab.h"
 
 typedef struct {
     CharId *items;
@@ -37,6 +39,32 @@ typedef struct {
     size_t cap;
 } AreaMap;
 
+// A character drawn on the stage. It flies from stop to stop: three in each
+// area, the first of which flashes, and then home.
+typedef struct {
+    Glide path;
+    const Coord *stops;
+    const LookRun *flash;
+    const LookRun *land;
+    Spot at;
+    uint32_t leg;
+    uint32_t legs;
+    uint32_t character_id;
+    uint32_t layer;
+    VisualHandle look;
+    bool flashing;
+    bool landed;
+} Bee;
+
+typedef struct {
+    size_t first;
+    size_t count;
+    size_t left;  // still flying
+} BeeSwarm;
+
+#define LAND_TICKS 3
+#define MOST_AREAS 10  // the digits of an area's name
+
 typedef struct {
     SwarmConfig config;
     IdVec *swarms;
@@ -48,6 +76,23 @@ typedef struct {
     bool call_next;
     char *active_swarm_area;
     IdVec current_swarm;
+    // Without input colours to respect, swarms are drawn on a stage and no
+    // character runs in the engine.
+    bool staged;
+    Stage stage;
+    EaseCurve area_curve, inner_curve, home_curve;
+    LookRuns flashes, lands;
+    Bee *bees;  // by swarm, in the swarm's order
+    size_t bees_len;
+    size_t bees_left;
+    Coord *stops;
+    size_t stops_len;
+    size_t *swarm_first;  // by swarm
+    Coord *swarm_spawns;
+    BeeSwarm *flying;     // in launch order
+    size_t flying_len;
+    uint32_t area;        // the area the last swarm was called to
+    uint32_t furthest;    // and the furthest one of its characters is heading for
 } Swarm;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -222,6 +267,48 @@ static void make_swarms(Swarm *st, EngineCtx *ctx, int64_t swarm_size) {
     }
 }
 
+static int swarm_stage_init(Swarm *st, EngineCtx *ctx, size_t n) {
+    Terminal *t = &ctx->terminal;
+    st->staged = true;
+    ease_curve_init(&st->area_curve, easing_named(EASE_OUT_SINE));
+    ease_curve_init(&st->inner_curve, easing_named(EASE_IN_OUT_SINE));
+    ease_curve_init(&st->home_curve, easing_named(EASE_IN_OUT_QUAD));
+    stage_runs_init(&st->flashes, t);
+    stage_runs_init(&st->lands, t);
+    st->bees = malloc((n + 1) * sizeof(Bee));
+    st->stops = malloc((n * (3 * MOST_AREAS + 1) + 1) * sizeof(Coord));
+    st->swarm_first = malloc((st->swarms_len + 1) * sizeof(size_t));
+    st->swarm_spawns = malloc((st->swarms_len + 1) * sizeof(Coord));
+    st->flying = malloc((st->swarms_len + 1) * sizeof(BeeSwarm));
+    return st->bees && st->stops && st->swarm_first && st->swarm_spawns && st->flying &&
+                   stage_init(&st->stage, t, n) == 0
+               ? 0
+               : -1;
+}
+
+// Draws the same random numbers as the per-character build, in its order.
+static int bee_build(Swarm *st, EngineCtx *ctx, CharId id, const AreaMap *areas, const Color *base,
+                     const Color *mirror, size_t mirror_len) {
+    const EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    SymbolId symbol = strtab_interned_handle(ch->input_symbol);
+    Bee *bee = &st->bees[st->bees_len++];
+    memset(bee, 0, sizeof(*bee));
+    bee->character_id = ch->character_id;
+    bee->stops = &st->stops[st->stops_len];
+    bee->legs = (uint32_t)areas->len * 3 + 1;
+    for (size_t k = 0; k < areas->len; k++) {
+        const CoordVec *coords = &areas->items[k].coords;
+        for (int stop = 0; stop < 3; stop++) {
+            st->stops[st->stops_len++] = coords->items[rng_choice_index(&ctx->rng, coords->len)];
+        }
+    }
+    st->stops[st->stops_len++] = ch->input_coord;
+    bee->flash = stage_runs_find(&st->flashes, symbol, base, base);
+    if (!bee->flash) bee->flash = stage_runs_add(&st->flashes, symbol, base, base, mirror, mirror_len);
+    bee->land = stage_runs_fade(&st->lands, symbol, &st->config.flash_color, &st->character_final_color_map[id].fg, 10);
+    return bee->flash && bee->land ? 0 : -1;
+}
+
 static int swarm_build(Effect *self, EngineCtx *ctx) {
     Swarm *st = self->state;
     SwarmConfig *cfg = &st->config;
@@ -296,6 +383,10 @@ static int swarm_build(Effect *self, EngineCtx *ctx) {
     memset(&no_ease, 0, sizeof(no_ease));
 
     int rc = 0;
+    if (ctx->terminal.config.existing_color_handling == EXISTING_COLOR_IGNORE &&
+        cfg->swarm_area_count_range.start >= 1 && cfg->swarm_area_count_range.end <= MOST_AREAS) {
+        rc = swarm_stage_init(st, ctx, chars_len);
+    }
     for (size_t swarm_index = 0; swarm_index < st->swarms_len && rc == 0; swarm_index++) {
         IdVec swarm;
         swarm.items = malloc(st->swarms[swarm_index].len * sizeof(CharId));
@@ -372,7 +463,14 @@ static int swarm_build(Effect *self, EngineCtx *ctx) {
             last_focus_coord = next_focus_coord;
         }
 
-        for (size_t si = 0; si < swarm.len && rc == 0; si++) {
+        if (st->staged) {
+            st->swarm_first[swarm_index] = st->bees_len;
+            st->swarm_spawns[swarm_index] = swarm_spawn;
+        }
+        for (size_t si = 0; si < swarm.len && rc == 0 && st->staged; si++) {
+            rc = bee_build(st, ctx, swarm.items[si], &area_map, &base, mirror, mirror_len);
+        }
+        for (size_t si = 0; si < swarm.len && rc == 0 && !st->staged; si++) {
             CharId id = swarm.items[si];
             EffectCharacter *ch = &ctx->terminal.arena.items[id];
             Coord input_coord = ch->input_coord;
@@ -660,8 +758,104 @@ static int swarm_build(Effect *self, EngineCtx *ctx) {
     return 0;
 }
 
+static void bee_enter(Swarm *st, Bee *bee, uint32_t leg, Coord from) {
+    bee->leg = leg;
+    bool home = leg + 1 == bee->legs;
+    bool area = !home && leg % 3 == 0;
+    EaseCurve *curve = home ? &st->home_curve : area ? &st->area_curve : &st->inner_curve;
+    glide_start(&bee->path, curve, home ? 0.45 : area ? 0.4 : 0.18, from, bee->stops[leg]);
+    bee->flashing = home || area;
+    if (bee->flashing) bee->look = bee->flash->looks[synced_frame(bee->path.length, 0.0, bee->flash->len)];
+    if (area) bee->layer = 1;
+}
+
+static void bees_fly(Swarm *st, size_t which) {
+    Stage *s = &st->stage;
+    BeeSwarm *swarm = &st->flying[which];
+    Bee *bees = st->bees + swarm->first;
+    for (size_t i = 0; i < swarm->count; i++) {
+        Bee *bee = &bees[i];
+        if (bee->landed) continue;
+        Spot at = glide_step(&bee->path);
+        bee->at = at;
+        uint32_t cell = stage_cell(s, at.column, at.row);
+        if (glide_over(&bee->path)) {
+            if (bee->leg + 1 == bee->legs) {
+                stage_land(s, cell, stage_rank(0, bee->character_id), bee->land, LAND_TICKS, s->now);
+                bee->landed = true;
+                swarm->left--;
+                st->bees_left--;
+                continue;
+            }
+            // Between areas the look of the flash stays as it was.
+            bee_enter(st, bee, bee->leg + 1, coord_new(at.column, at.row));
+            if (which + 1 == st->flying_len && bee->leg % 3 == 0 && bee->leg + 1 < bee->legs &&
+                bee->leg / 3 > st->furthest) {
+                st->furthest = bee->leg / 3;
+            }
+        } else if (bee->flashing) {
+            bee->look = bee->flash->looks[synced_frame(bee->path.length, bee->path.reached, bee->flash->len)];
+        }
+        stage_put(s, cell, stage_rank(bee->layer, bee->character_id), bee->look);
+    }
+}
+
+static void swarm_launch(Swarm *st) {
+    size_t at = --st->swarms_len;
+    BeeSwarm *swarm = &st->flying[st->flying_len++];
+    swarm->first = st->swarm_first[at];
+    swarm->count = st->swarms[at].len;
+    swarm->left = swarm->count;
+    st->bees_left += swarm->count;
+    st->area = 0;
+    st->furthest = 0;
+    for (size_t i = swarm->first; i < swarm->first + swarm->count; i++) {
+        Bee *bee = &st->bees[i];
+        bee_enter(st, bee, 0, st->swarm_spawns[at]);
+        bee->look = bee->flash->looks[0];
+    }
+}
+
+// The first of the swarm to reach the next area calls the others there.
+static void swarm_follow(Swarm *st, EngineCtx *ctx) {
+    const BeeSwarm *swarm = &st->flying[st->flying_len - 1];
+    Bee *bees = st->bees + swarm->first;
+    size_t first = 0;
+    while (bees[first].landed || bees[first].leg + 1 == bees[first].legs || bees[first].leg % 3 != 0 ||
+           bees[first].leg / 3 <= st->area) {
+        first++;
+    }
+    st->area = bees[first].leg / 3;
+    for (size_t i = 0; i < swarm->count; i++) {
+        if (i == first || !(rng_random(&ctx->rng) < st->config.swarm_coordination)) continue;
+        bee_enter(st, &bees[i], st->area * 3, coord_new(bees[i].at.column, bees[i].at.row));
+        bees[i].look = bees[i].flash->looks[0];
+    }
+}
+
+static const char *swarm_next_staged(Swarm *st, EngineCtx *ctx) {
+    Stage *s = &st->stage;
+    if (!st->swarms_len && !st->bees_left && !s->fades_len) return NULL;
+    if (st->swarms_len && st->call_next) {
+        st->call_next = false;
+        swarm_launch(st);
+    }
+    size_t current = st->flying_len ? st->flying[st->flying_len - 1].count : 0;
+    if (st->bees_left + s->fades_len < current) st->call_next = true;
+    if (st->furthest > st->area) swarm_follow(st, ctx);
+    stage_begin(s);
+    for (size_t k = 0; k < st->flying_len; k++) {
+        if (st->flying[k].left) bees_fly(st, k);
+    }
+    stage_end(s);
+    return engine_frame(ctx);
+}
+
 static const char *swarm_next_frame(Effect *self, EngineCtx *ctx) {
     Swarm *st = self->state;
+    if (st->staged) {
+        return swarm_next_staged(st, ctx);
+    }
     if (st->swarms_len > 0 || !ac_is_empty(&ctx->active_characters)) {
         if (st->swarms_len > 0 && st->call_next) {
             st->call_next = false;
@@ -685,10 +879,13 @@ static const char *swarm_next_frame(Effect *self, EngineCtx *ctx) {
         }
         if (st->current_swarm.len > 0) {
             int64_t area = first_char_digit(st->active_swarm_area);
+            // Names are interned and a swarm shares a few: one that failed the
+            // test fails it for every character on the same path.
+            const char *rejected = NULL;
             for (size_t i = 0; i < st->current_swarm.len; i++) {
                 CharId id = st->current_swarm.items[i];
                 const char *active = ctx->terminal.arena.items[id].motion.active_path;
-                if (!active) {
+                if (!active || active == rejected) {
                     continue;
                 }
                 // Compare in place; only an adopted area needs its own copy.
@@ -704,6 +901,7 @@ static const char *swarm_next_frame(Effect *self, EngineCtx *ctx) {
                     }
                     break;
                 }
+                rejected = active;
             }
         }
         engine_update(ctx, self);
@@ -724,6 +922,17 @@ static void swarm_destroy(Effect *self) {
     idvec_free(&st->current_swarm);
     free(st->character_final_color_map);
     free(st->final_present);
+    stage_free(&st->stage);
+    ease_curve_free(&st->area_curve);
+    ease_curve_free(&st->inner_curve);
+    ease_curve_free(&st->home_curve);
+    stage_runs_free(&st->flashes);
+    stage_runs_free(&st->lands);
+    free(st->bees);
+    free(st->stops);
+    free(st->swarm_first);
+    free(st->swarm_spawns);
+    free(st->flying);
     free(st->active_swarm_area);
     free(st);
     free(self);

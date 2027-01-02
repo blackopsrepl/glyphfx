@@ -126,19 +126,19 @@ struct Easing;
 
 typedef struct {
     VisualHandle current_visual;
+    int32_t render_id;  // arena index, for the renderer's change log
     const char *active_scene;  // process-lifetime interned name, or NULL
     Scene *active_scene_ref;  // borrowed; the scene active_scene names, or NULL
+    OrdMap scenes;
+    SymbolId input_symbol;
+    ExistingColorHandling existing_color_handling;
     bool use_xterm_colors;
     bool no_color;
-    ExistingColorHandling existing_color_handling;
-    SymbolId input_symbol;
-    bool has_input_fg;
-    Color input_fg_color;
-    bool has_input_bg;
-    Color input_bg_color;
     bool input_bold;
-    int32_t render_id;  // arena index, for the renderer's change log
-    OrdMap scenes;  // cold lookup storage follows the playback fields
+    bool has_input_fg;
+    bool has_input_bg;
+    Color input_fg_color;
+    Color input_bg_color;
 } Animation;
 
 void animation_init(Animation *anim, const char *input_symbol);
@@ -148,6 +148,8 @@ void animation_set_appearance(Animation *anim, bool uses_input_preexisting_color
 // Handle-native restyle: no string hashing or comparison on the hot path.
 void animation_set_appearance_symbol(Animation *anim, bool uses_input_preexisting_colors, SymbolId symbol,
                                      const ColorPair *colors);
+// The same restyle with its visual already resolved by visual_make_appearance_symbol.
+void animation_show_visual(Animation *anim, VisualHandle visual);
 // Returns a stable pointer to the interned scene id (NULL on failure).
 const char *animation_new_scene(Animation *anim, bool is_looping, bool has_sync, SyncMetric sync, bool has_ease,
                                 Easing ease, const char *scene_id, bool uses_input_preexisting_colors);
@@ -158,11 +160,32 @@ void animation_clear_scenes(Animation *anim);
 
 // Scene operations.
 void scene_free(Scene *scene);
-// Releases the engine-wide frame pool. Called between runs, like visual_free.
-void frame_pool_free(void);
 int scene_add_frame(Scene *scene, const char *symbol, int64_t duration, const VisualParams *params);
 // Handle-native: effects intern their glyphs once at build time.
 int scene_add_frame_symbol(Scene *scene, SymbolId symbol, int64_t duration, const VisualParams *params);
+// A frame whose visual is already resolved. Only valid on a scene without
+// preexisting colours or bold (scene_looks_shared): those override the look.
+bool scene_looks_shared(const Scene *scene);
+int scene_add_frame_visual(Scene *scene, VisualHandle visual, int64_t duration);
+// scene_add_frame_visual for a run whose durations sum to ticks, each at least 1.
+int scene_add_frames(Scene *scene, const Frame *frames, size_t count, int64_t ticks);
+
+// The looks of a few symbols in a few colours, for scenes that pick both at
+// random. Each is resolved on first use, so the pool keeps its order. Only for
+// scenes with scene_looks_shared. symbols and colors are borrowed.
+typedef struct {
+    SymbolId *symbols;
+    const Color *colors;
+    size_t n_colors;
+    VisualHandle *looks;
+} LookTable;
+int look_table_init(LookTable *t, char *const *symbols, size_t n_symbols, const Color *colors, size_t n_colors);
+void look_table_free(LookTable *t);
+VisualHandle look_table_resolve(LookTable *t, const Scene *scene, size_t symbol, size_t color);
+static inline VisualHandle look_table_get(LookTable *t, const Scene *scene, size_t symbol, size_t color) {
+    VisualHandle look = t->looks[symbol * t->n_colors + color];
+    return look ? look : look_table_resolve(t, scene, symbol, color);
+}
 // Appends every frame of src to dst. An empty destination shares src's immutable
 // pooled frame list; otherwise frames are bulk-copied into the destination tail.
 // Playback counters remain per scene and easing bookkeeping matches scene_add_frame.

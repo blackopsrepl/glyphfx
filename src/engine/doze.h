@@ -47,17 +47,29 @@ struct EngineCtx;
 typedef struct {
     uint64_t *bits;      // dozing characters
     uint64_t *snapshot;  // the running update's snapshot of the active set
-    size_t nwords;       // words in bits and snapshot
+    // Mirrored characters (engine/motion_batch.h) whose animation does nothing
+    // on a pure step, or only follows the path's progress.
+    uint64_t *calm;
+    uint64_t *synced;
+    size_t nwords;       // words in each of the bitmaps
     size_t snapshot_words;  // words of the running update's snapshot
     uint32_t *until;     // the last update the doze covers
     struct Scene **scene;  // the scene the doze counts down in (pooled, stable)
     size_t nslots;
-    size_t live;         // dozing characters, so the wake check is one load when none
+    size_t live;         // dozing, calm and synced characters, so the wake check
+                         // is one load when there are none
     uint32_t count;      // updates started
     bool in_update;
     CharId cursor;       // the character being ticked by engine_update
     struct EngineCtx *ctx;
 } Doze;
+
+// The longest doze computed at once. A doze re-arms on the tick that ends it,
+// so the cap only bounds the look-ahead walk, not the skipped work. Builds may
+// lower it (-DDOZE_MAX_TICKS=1) to exercise many more doze boundaries.
+#ifndef DOZE_MAX_TICKS
+#define DOZE_MAX_TICKS 4096
+#endif
 
 extern Doze *g_doze;
 
@@ -81,10 +93,27 @@ static inline bool doze_is_dozing(const Doze *d, CharId id) {
     return (size_t)id < d->nslots && ((d->bits[(size_t)id >> 6] >> (id & 63)) & 1u);
 }
 
-// End `id`'s doze, if any, before its playback state is read or changed.
+// The character's animation is to be looked at again on its next tick.
+static inline void doze_forget_lane(Doze *d, CharId id) {
+    size_t w = (size_t)id >> 6;
+    uint64_t bit = UINT64_C(1) << (id & 63);
+    if ((size_t)id < d->nslots && ((d->calm[w] | d->synced[w]) & bit)) {
+        d->calm[w] &= ~bit;
+        d->synced[w] &= ~bit;
+        d->live--;
+    }
+}
+
+// End `id`'s doze, calm or syncing, if any, before its playback state is read
+// or changed.
 static inline void doze_wake(CharId id) {
-    if (g_doze && g_doze->live && id >= 0 && doze_is_dozing(g_doze, id)) {
-        doze_wake_slow(id);
+    if (g_doze && g_doze->live && id >= 0) {
+        // A dozer has no path, so it is neither calm nor synced.
+        if (doze_is_dozing(g_doze, id)) {
+            doze_wake_slow(id);
+        } else {
+            doze_forget_lane(g_doze, id);
+        }
     }
 }
 

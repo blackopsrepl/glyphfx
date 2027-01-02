@@ -5,11 +5,16 @@
 // injected monotonic clock at the upstream points (build, fade_complete,
 // next_frame). Rain/spark reclaim-on-event is wired as Callback actions that
 // dispatch back into the pools, matching the reference.
+//
+// The text stays where it is and plays its scenes as one, so it is painted from
+// one clock into a backdrop; only a character a strike has touched glows on its
+// own. What falls and flies runs through the engine and is drawn over that.
 #include "effects/thunderstorm.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,8 +31,6 @@
 #include "utils/pycompat.h"
 #include "utils/strtab.h"
 
-/// fade_complete: phase -> storm, restart clock.
-#define CB_FADE_COMPLETE 0u
 /// ThunderstormIterator.hide_character.
 #define CB_HIDE_CHARACTER 1u
 /// ThunderstormIterator.make_char_glow.
@@ -59,8 +62,54 @@ typedef struct {
     int64_t cooling_frames;
 } SparkInit;
 
+// The scenes of a text character, one after another in one list of frames.
+typedef enum {
+    TEXT_GLOW,
+    TEXT_FADE,
+    TEXT_FLASH,
+    TEXT_UNFADE,
+    TEXT_SCENES,
+} TextScene;
+
+typedef struct {
+    const Frame *frames;
+    size_t len;
+    uint32_t row, column;  // on the screen
+    int64_t glowed;        // ticks of the glow played; an interrupted one goes on from there
+    bool glowing;
+} TextChar;
+
+typedef struct {
+    TextChar *chars;       // those on the screen
+    size_t len;
+    int32_t *of_character;  // by CharId, -1 for the others
+    size_t of_character_len;
+    size_t first[TEXT_SCENES];  // where each scene starts among the frames
+    size_t frames_most;
+    FrameMemo *runs;
+    // What all of them play, if anything.
+    bool playing;
+    TextScene scene;
+    int64_t played;
+    int64_t ticks;
+    size_t shown;           // the frame last painted
+    Easing flash_ease;
+    uint32_t *glowing;      // indices
+    size_t glowing_len;
+    // What is behind the engine's characters, and where those were drawn.
+    VisualHandle *backdrop;
+    uint32_t *drawn_at;     // by cell: the last frame a character was there
+    uint32_t *drawn;        // the cells, this frame's after the last one's
+    size_t drawn_len;
+    size_t drawn_cap;
+    CharId *winners;        // of each of this frame's cells
+    uint32_t *winner_of;    // by cell: its place among them
+    uint32_t frame;
+} Text;
+
 typedef struct {
     ThunderstormConfig config;
+    Text text;
     int64_t delay;
     int64_t strike_progression_delay;
     ParticlePool rain_pool;
@@ -78,9 +127,6 @@ typedef struct {
     bool has_spark_pool;
     Gradient spark_gradient;
     bool has_spark_gradient;
-    CharId *pending_glow_chars;
-    size_t pending_glow_chars_len;
-    size_t pending_glow_chars_cap;
     bool strike_in_progress;
     double strike_branch_chance;
     Phase phase;
@@ -88,18 +134,6 @@ typedef struct {
 } Thunderstorm;
 
 // --- small helpers --------------------------------------------------------
-
-static char *dup_cstr(const char *s) {
-    if (!s) {
-        s = "";
-    }
-    size_t n = strlen(s);
-    char *out = malloc(n + 1);
-    if (out) {
-        memcpy(out, s, n + 1);
-    }
-    return out;
-}
 
 static Easing no_ease(void) {
     Easing e;
@@ -328,6 +362,28 @@ static int add_color_pair_gradient_frames(Scene *scene, const char *symbol, cons
     return rc;
 }
 
+/// A frame for each colour of fg, on the background of `on` if it has one.
+static int add_lit_frames(Scene *scene, const char *symbol, const Gradient *fg, const ColorPair *on,
+                          int64_t duration) {
+    VisualParams vp;
+    memset(&vp, 0, sizeof(vp));
+    vp.has_colors = true;
+    vp.colors.has_fg = true;
+    vp.colors.has_bg = on->has_bg;
+    vp.colors.bg = on->bg;
+    for (size_t i = 0; i < fg->len; i++) {
+        vp.colors.fg = fg->spectrum[i];
+        if (scene_add_frame(scene, symbol, duration, &vp) != 0) return -1;
+    }
+    return 0;
+}
+
+static int add_gradient_frames(Scene *scene, const char *symbol, const Gradient *fg, int64_t duration) {
+    ColorPair none;
+    memset(&none, 0, sizeof(none));
+    return add_lit_frames(scene, symbol, fg, &none, duration);
+}
+
 // --- particle initializers / path setups ----------------------------------
 
 /// build_rain_pool's initialize_raindrop.
@@ -435,6 +491,144 @@ static void setup_sparks_for_impact(void *user, EngineCtx *ctx, CharId id) {
     (void)engine_register_event(ctx, id, EVENT_SCENE_COMPLETE, &caller, &action);
     engine_activate_scene(ctx, self, id, "glow");
     engine_activate_path(ctx, self, id, spark_path);
+}
+
+// --- the text -------------------------------------------------------------
+
+static int64_t text_duration(const Thunderstorm *st, TextScene scene) {
+    if (scene == TEXT_GLOW) return st->config.text_glow_time;
+    return scene == TEXT_FLASH ? 6 : 12;
+}
+
+static void text_show(Text *text, Terminal *t, const TextChar *c, size_t frame) {
+    if (frame >= c->len || !c->frames[frame].visual) return;
+    size_t cell = (size_t)c->row * t->cache_width + c->column;
+    text->backdrop[cell] = c->frames[frame].visual;
+    // Under a character it is painted once that has moved on.
+    if (text->drawn_at[cell] != text->frame) terminal_paint(t, c->row, c->column, text->backdrop[cell]);
+}
+
+static void text_play(Thunderstorm *st, TextScene scene) {
+    Text *text = &st->text;
+    for (size_t i = 0; i < text->glowing_len; i++) text->chars[text->glowing[i]].glowing = false;
+    text->glowing_len = 0;
+    size_t end = scene + 1 < TEXT_SCENES ? text->first[scene + 1] : text->frames_most;
+    text->playing = true;
+    text->scene = scene;
+    text->played = 0;
+    text->ticks = (int64_t)(end - text->first[scene]) * text_duration(st, scene);
+    text->shown = SIZE_MAX;
+}
+
+static void text_glow(Thunderstorm *st, Terminal *t, CharId id) {
+    Text *text = &st->text;
+    if ((size_t)id >= text->of_character_len || text->of_character[id] < 0) return;
+    uint32_t index = (uint32_t)text->of_character[id];
+    TextChar *c = &text->chars[index];
+    text_show(text, t, c, text->first[TEXT_GLOW] + (size_t)(c->glowed / st->config.text_glow_time));
+    if (!c->glowing) text->glowing[text->glowing_len++] = index;
+    c->glowing = true;
+}
+
+static bool text_busy(const Text *text) {
+    return text->playing || text->glowing_len > 0;
+}
+
+// One tick. True when it ended the scene they all play.
+static bool text_tick(Thunderstorm *st, Terminal *t) {
+    Text *text = &st->text;
+    if (text->playing) {
+        int64_t tick = text->played++;
+        if (text->scene == TEXT_FLASH) tick = eased_frame_index(&text->flash_ease, text->ticks, tick);
+        size_t frame = text->first[text->scene] + (size_t)(tick / text_duration(st, text->scene));
+        if (frame != text->shown) {
+            for (size_t i = 0; i < text->len; i++) text_show(text, t, &text->chars[i], frame);
+            text->shown = frame;
+        }
+        text->playing = text->played < text->ticks;
+        return !text->playing;
+    }
+    const int64_t duration = st->config.text_glow_time;
+    const int64_t ticks = (int64_t)(text->first[TEXT_FADE] - text->first[TEXT_GLOW]) * duration;
+    size_t keep = 0;
+    for (size_t i = 0; i < text->glowing_len; i++) {
+        uint32_t index = text->glowing[i];
+        TextChar *c = &text->chars[index];
+        if (c->glowed % duration == 0) {
+            text_show(text, t, c, text->first[TEXT_GLOW] + (size_t)(c->glowed / duration));
+        }
+        if (++c->glowed == ticks) {
+            c->glowed = 0;
+            c->glowing = false;
+        } else {
+            text->glowing[keep++] = index;
+        }
+    }
+    text->glowing_len = keep;
+    return false;
+}
+
+// Draws the engine's characters over the backdrop: the highest in each cell, and
+// the backdrop again where there is none any more.
+static void text_draw_over(Text *text, Terminal *t) {
+    const size_t width = t->cache_width;
+    const size_t before = text->drawn_len;
+    const uint32_t frame = ++text->frame;
+    if (before + t->visible_characters_len >= text->drawn_cap) {
+        size_t cap = (before + t->visible_characters_len) * 2 + 64;
+        uint32_t *drawn = realloc(text->drawn, cap * sizeof(uint32_t));
+        if (drawn) text->drawn = drawn;
+        CharId *winners = realloc(text->winners, cap * sizeof(CharId));
+        if (winners) text->winners = winners;
+        if (!drawn || !winners) {
+            fputs("glyphfx: out of memory (thunderstorm)\n", stderr);
+            abort();
+        }
+        text->drawn_cap = cap;
+    }
+    uint32_t *now = text->drawn + before;
+    size_t n = 0;
+    for (size_t i = 0; i < t->visible_characters_len; i++) {
+        CharId id = t->visible_characters[i];
+        const EffectCharacter *ch = &t->arena.items[id];
+        size_t row, column;
+        if (!terminal_cell_at(t, ch->motion.current_coord, &row, &column)) continue;
+        size_t cell = row * width + column;
+        if (text->drawn_at[cell] != frame) {
+            text->drawn_at[cell] = frame;
+            text->winner_of[cell] = (uint32_t)n;
+            text->winners[n] = id;
+            now[n++] = (uint32_t)cell;
+            continue;
+        }
+        CharId *winner = &text->winners[text->winner_of[cell]];
+        const EffectCharacter *held = &t->arena.items[*winner];
+        if (ch->layer > held->layer || (ch->layer == held->layer && ch->character_id > held->character_id)) {
+            *winner = id;
+        }
+    }
+    for (size_t i = 0; i < before; i++) {
+        size_t cell = text->drawn[i];
+        if (text->drawn_at[cell] != frame) terminal_paint(t, cell / width, cell % width, text->backdrop[cell]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        terminal_paint(t, now[i] / width, now[i] % width,
+                       t->arena.items[text->winners[i]].animation.current_visual);
+    }
+    memmove(text->drawn, now, n * sizeof(uint32_t));
+    text->drawn_len = n;
+}
+
+static void text_free(Text *text) {
+    free(text->chars);
+    free(text->of_character);
+    framemo_free(text->runs);
+    free(text->glowing);
+    free(text->backdrop);
+    free(text->drawn_at);
+    free(text->drawn);
+    free(text->winners);
+    free(text->winner_of);
 }
 
 // --- strike pool ----------------------------------------------------------
@@ -557,34 +751,38 @@ static void lightning_strike(Effect *self, EngineCtx *ctx) {
     }
     Easing flash_ease = easing_cubic_bezier(0.0, 1.6, 1.0, rng_uniform(&ctx->rng, -0.6, 0.4));
 
+    // The frames depend on the symbol alone.
+    struct {
+        const char *symbol;
+        FrameRun flash;
+        FrameRun fade;
+    } made[3];
+    size_t made_len = 0;
     for (size_t i = 0; i < st->pending_strike_chars_len; i++) {
         CharId strike_char = st->pending_strike_chars[i];
-        char *symbol = dup_cstr(visual_symbol(ctx->terminal.arena.items[strike_char].animation.current_visual));
+        Animation *anim = &ctx->terminal.arena.items[strike_char].animation;
+        const char *symbol = visual_symbol(anim->current_visual);
         bool uses_pre = ctx->terminal.arena.items[strike_char].uses_input_preexisting_colors;
-
-        const char *flash_scn = animation_new_scene(&ctx->terminal.arena.items[strike_char].animation, false, false,
-                                                    SYNC_DISTANCE, true, flash_ease, "flash", uses_pre);
-        Scene *scene = flash_scn
-                           ? (Scene *)om_get(&ctx->terminal.arena.items[strike_char].animation.scenes, flash_scn)
-                           : NULL;
-        for (size_t j = 0; j < strike_gradient.len; j++) {
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors.has_fg = true;
-            vp.colors.fg = strike_gradient.spectrum[j];
-            scene_add_frame(scene, symbol, 6, &vp);
-        }
-        const char *fade_scn = animation_new_scene(&ctx->terminal.arena.items[strike_char].animation, false, false,
-                                                   SYNC_DISTANCE, false, no_ease(), "fade", uses_pre);
-        scene = fade_scn ? (Scene *)om_get(&ctx->terminal.arena.items[strike_char].animation.scenes, fade_scn) : NULL;
-        for (size_t j = 0; j < fade_gradient.len; j++) {
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors.has_fg = true;
-            vp.colors.fg = fade_gradient.spectrum[j];
-            scene_add_frame(scene, symbol, 2, &vp);
+        const char *flash_scn =
+            animation_new_scene(anim, false, false, SYNC_DISTANCE, true, flash_ease, "flash", uses_pre);
+        const char *fade_scn =
+            animation_new_scene(anim, false, false, SYNC_DISTANCE, false, no_ease(), "fade", uses_pre);
+        Scene *flash = flash_scn ? (Scene *)om_get(&anim->scenes, flash_scn) : NULL;
+        Scene *fade = fade_scn ? (Scene *)om_get(&anim->scenes, fade_scn) : NULL;
+        if (!flash || !fade) continue;
+        size_t known = 0;
+        while (known < made_len && made[known].symbol != symbol) known++;
+        if (known < made_len) {
+            scene_set_frame_run(flash, made[known].flash);
+            scene_set_frame_run(fade, made[known].fade);
+        } else {
+            add_gradient_frames(flash, symbol, &strike_gradient, 6);
+            add_gradient_frames(fade, symbol, &fade_gradient, 2);
+            if (made_len < 3) {
+                made[made_len].symbol = symbol;
+                made[made_len].flash = scene_frame_run(flash);
+                made[made_len++].fade = scene_frame_run(fade);
+            }
         }
         ctx->terminal.arena.items[strike_char].layer = 1;
         renderer_layer(strike_char, 1);
@@ -617,21 +815,9 @@ static void lightning_strike(Effect *self, EngineCtx *ctx) {
         action.cb.id = CB_RETURN_STRIKE_TO_POOL;
         (void)engine_register_event(ctx, strike_char, EVENT_SCENE_COMPLETE, &fade_caller, &action);
 
-        free(symbol);
     }
 
-    size_t text_len = 0;
-    CharId *text_chars = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &text_len);
-    for (size_t i = 0; i < text_len; i++) {
-        Scene *scene = (Scene *)om_get(&ctx->terminal.arena.items[text_chars[i]].animation.scenes, "flash");
-        if (scene) {
-            scene_wake(scene);
-            scene->has_ease = true;
-            scene->cold->ease = flash_ease;
-        }
-    }
-    free(text_chars);
+    st->text.flash_ease = flash_ease;
     gradient_free(&strike_gradient);
     gradient_free(&fade_gradient);
 }
@@ -692,15 +878,7 @@ static void step_lightning_strike(Effect *self, EngineCtx *ctx) {
                 ac_insert(&ctx->active_characters, strike_char);
             }
             st->active_strike_chars_len = 0;
-
-            size_t text_len = 0;
-            CharId *text_chars = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                         CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &text_len);
-            for (size_t i = 0; i < text_len; i++) {
-                engine_activate_scene(ctx, self, text_chars[i], "flash");
-                ac_insert(&ctx->active_characters, text_chars[i]);
-            }
-            free(text_chars);
+            text_play(st, TEXT_FLASH);
         }
     }
 }
@@ -724,16 +902,148 @@ static void thunderstorm_rain(Effect *self, EngineCtx *ctx) {
     st->delay = rng_randint(&ctx->rng, 1, 7);
 }
 
-/// pre_storm_text_fade / post_storm_text_fade_in.
-static void thunderstorm_text_scene(Effect *self, EngineCtx *ctx, const char *scene_id) {
-    size_t len = 0;
-    CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &len);
-    for (size_t i = 0; i < len; i++) {
-        engine_activate_scene(ctx, self, characters[i], scene_id);
-        ac_insert(&ctx->active_characters, characters[i]);
+/// The text character's scenes: the glow after a strike, the fade before the
+/// storm, the flash of lightning and the way back from the storm.
+static int thunderstorm_text_frames(Thunderstorm *st, EngineCtx *ctx, const CoordColorMap *mapping, CharId id,
+                                    FrameRun *out) {
+    const ThunderstormConfig *cfg = &st->config;
+    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    const char *input_symbol = ch->input_symbol;
+    const Animation *anim = &ch->animation;
+    ExistingColorHandling handling = ctx->terminal.config.existing_color_handling;
+    bool dynamic = handling == EXISTING_COLOR_DYNAMIC;
+    bool shared = !dynamic && !(handling == EXISTING_COLOR_ALWAYS && ch->uses_input_preexisting_colors);
+
+    ColorPair visible_colors;
+    ColorPair restore_colors;
+    memset(&visible_colors, 0, sizeof(visible_colors));
+    memset(&restore_colors, 0, sizeof(restore_colors));
+    visible_colors.has_fg = true;
+    if (dynamic) {
+        if (anim->has_input_fg) {
+            visible_colors.fg = anim->input_fg_color;
+        } else {
+            color_from_hex("808080", &visible_colors.fg);  // a neutral gray
+        }
+        visible_colors.has_bg = anim->has_input_bg;
+        visible_colors.bg = anim->input_bg_color;
+        restore_colors.has_fg = anim->has_input_fg;
+        restore_colors.fg = anim->input_fg_color;
+        restore_colors.has_bg = anim->has_input_bg;
+        restore_colors.bg = anim->input_bg_color;
+    } else {
+        const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+        if (mapped) {
+            visible_colors.fg = *mapped;
+        }
+        restore_colors = visible_colors;
     }
-    free(characters);
+    if (shared) {
+        const FrameRun *known = framemo_get_run(st->text.runs, input_symbol, visible_colors.fg);
+        if (known) {
+            *out = *known;
+            return 0;
+        }
+    }
+    ColorPair storm_colors = adjust_color_pair_brightness(&visible_colors, 0.5);
+    const char *name = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease(), "",
+                                           ch->uses_input_preexisting_colors);
+    Scene *scene = name ? (Scene *)om_get(&ch->animation.scenes, name) : NULL;
+    if (!scene) return -1;
+    size_t *first = st->text.first;
+    VisualParams storm;
+    memset(&storm, 0, sizeof(storm));
+    storm.has_colors = true;
+    storm.colors = storm_colors;
+
+    first[TEXT_GLOW] = 0;
+    Color glow_stops[2] = {cfg->glowing_text_color, storm_colors.fg};
+    Gradient gradient;
+    if (gradient_with_steps(glow_stops, 2, 7, false, &gradient) != 0) return -1;
+    int rc = add_lit_frames(scene, input_symbol, &gradient, &storm_colors, cfg->text_glow_time);
+    gradient_free(&gradient);
+    if (rc == 0 && dynamic) rc = scene_add_frame(scene, input_symbol, cfg->text_glow_time, &storm);
+
+    first[TEXT_FADE] = scene->all_frames_len;
+    Color fade_stops[2] = {visible_colors.fg, storm_colors.fg};
+    Gradient fade;
+    if (gradient_with_steps(fade_stops, 2, 7, false, &fade) != 0) return -1;
+    if (rc == 0 && dynamic) {
+        rc = add_color_pair_gradient_frames(scene, input_symbol, &visible_colors, &storm_colors, 7, 12);
+        if (rc == 0) rc = scene_add_frame(scene, input_symbol, 12, &storm);
+    } else if (rc == 0) {
+        rc = add_gradient_frames(scene, input_symbol, &fade, 12);
+    }
+
+    first[TEXT_FLASH] = scene->all_frames_len;
+    Color flash_stops[2] = {storm_colors.fg, color_adjust_brightness(&visible_colors.fg, 1.7)};
+    if (rc == 0) rc = gradient_with_steps(flash_stops, 2, 7, true, &gradient);
+    if (rc == 0) {
+        rc = add_lit_frames(scene, input_symbol, &gradient, &storm_colors, 6);
+        gradient_free(&gradient);
+    }
+
+    first[TEXT_UNFADE] = scene->all_frames_len;
+    if (rc == 0 && dynamic) {
+        VisualParams vp;
+        memset(&vp, 0, sizeof(vp));
+        vp.has_colors = true;
+        vp.colors = visible_colors;
+        rc = add_color_pair_gradient_frames(scene, input_symbol, &storm_colors, &visible_colors, 7, 12);
+        if (rc == 0) rc = scene_add_frame(scene, input_symbol, 12, &vp);
+        if (rc == 0 && !colorpair_eq(&restore_colors, &visible_colors)) {
+            vp.colors = restore_colors;
+            rc = scene_add_frame(scene, input_symbol, 12, &vp);
+        }
+    } else if (rc == 0) {
+        for (size_t i = 0; i < fade.len / 2; i++) {
+            Color held = fade.spectrum[i];
+            fade.spectrum[i] = fade.spectrum[fade.len - 1 - i];
+            fade.spectrum[fade.len - 1 - i] = held;
+        }
+        rc = add_gradient_frames(scene, input_symbol, &fade, 12);
+    }
+    gradient_free(&fade);
+    if (rc == 0 && shared) rc = framemo_put(st->text.runs, input_symbol, visible_colors.fg, scene);
+    *out = scene_frame_run(scene);
+    return rc;
+}
+
+static int thunderstorm_build_text(Thunderstorm *st, EngineCtx *ctx, const CoordColorMap *mapping) {
+    Text *text = &st->text;
+    Terminal *t = &ctx->terminal;
+    terminal_take_grid(t);
+    size_t cells = t->cache_width * t->cache_height;
+    size_t n = 0;
+    CharId *ids = terminal_get_characters(t, &ctx->rng, character_filter_default(), CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT,
+                                          &n);
+    text->of_character_len = t->arena.len;
+    text->chars = malloc((n + 1) * sizeof(TextChar));
+    text->of_character = malloc((t->arena.len + 1) * sizeof(int32_t));
+    text->runs = framemo_new();
+    text->glowing = malloc((n + 1) * sizeof(uint32_t));
+    text->backdrop = calloc(cells + 1, sizeof(VisualHandle));
+    text->drawn_at = calloc(cells + 1, sizeof(uint32_t));
+    text->winner_of = malloc((cells + 1) * sizeof(uint32_t));
+    text->frame = 1;
+    int rc = ids && text->chars && text->of_character && text->runs && text->glowing && text->backdrop &&
+                     text->drawn_at && text->winner_of
+                 ? 0
+                 : -1;
+    for (size_t i = 0; i < t->arena.len && rc == 0; i++) text->of_character[i] = -1;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        FrameRun run;
+        rc = thunderstorm_text_frames(st, ctx, mapping, ids[i], &run);
+        if (rc != 0) break;
+        if (run.len > text->frames_most) text->frames_most = run.len;
+        size_t row, column;
+        if (!terminal_cell_at(t, t->arena.items[ids[i]].input_coord, &row, &column)) continue;
+        text->of_character[ids[i]] = (int32_t)text->len;
+        text->chars[text->len++] =
+            (TextChar){.frames = run.frames, .len = run.len, .row = (uint32_t)row, .column = (uint32_t)column};
+    }
+    free(ids);
+    return rc;
 }
 
 // --- effect lifecycle -----------------------------------------------------
@@ -779,226 +1089,7 @@ static int thunderstorm_build(Effect *self, EngineCtx *ctx) {
     }
     build_strike_characters(self, ctx, 200);
 
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
-    Color dynamic_neutral_gray;
-    color_from_hex("808080", &dynamic_neutral_gray);
-    Easing ease = no_ease();
-
-    size_t all_len = 0;
-    CharId *all_chars = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &all_len);
-    int rc = 0;
-    for (size_t i = 0; i < all_len && rc == 0; i++) {
-        CharId id = all_chars[i];
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
-        const char *input_symbol = ch->input_symbol;
-        Coord input_coord = ch->input_coord;
-        bool uses_pre = ch->uses_input_preexisting_colors;
-        bool has_input_fg = ch->animation.has_input_fg;
-        Color input_fg = ch->animation.input_fg_color;
-        bool has_input_bg = ch->animation.has_input_bg;
-        Color input_bg = ch->animation.input_bg_color;
-
-        ColorPair visible_colors;
-        ColorPair restore_colors;
-        memset(&visible_colors, 0, sizeof(visible_colors));
-        memset(&restore_colors, 0, sizeof(restore_colors));
-        if (dynamic) {
-            visible_colors.has_fg = true;
-            visible_colors.fg = has_input_fg ? input_fg : dynamic_neutral_gray;
-            visible_colors.has_bg = has_input_bg;
-            visible_colors.bg = input_bg;
-            restore_colors.has_fg = has_input_fg;
-            restore_colors.fg = input_fg;
-            restore_colors.has_bg = has_input_bg;
-            restore_colors.bg = input_bg;
-        } else {
-            const Color *mapped = coordcolormap_get(&final_gradient_mapping, input_coord);
-            visible_colors.has_fg = true;
-            if (mapped) {
-                visible_colors.fg = *mapped;
-            }
-            restore_colors = visible_colors;
-        }
-        ColorPair storm_colors = adjust_color_pair_brightness(&visible_colors, 0.5);
-
-        // post-strike glow and cool scene
-        Color glow_stops[2] = {cfg->glowing_text_color, storm_colors.fg};
-        Gradient glow_fg_gradient;
-        if (gradient_with_steps(glow_stops, 2, 7, false, &glow_fg_gradient) != 0) {
-            rc = -1;
-            break;
-        }
-        const char *glow_scn = animation_new_scene(&ctx->terminal.arena.items[id].animation, false, false,
-                                                   SYNC_DISTANCE, false, ease, "glow", uses_pre);
-        Scene *glow_scene =
-            glow_scn ? (Scene *)om_get(&ctx->terminal.arena.items[id].animation.scenes, glow_scn) : NULL;
-        for (size_t j = 0; j < glow_fg_gradient.len && rc == 0; j++) {
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors.has_fg = true;
-            vp.colors.fg = glow_fg_gradient.spectrum[j];
-            vp.colors.has_bg = storm_colors.has_bg;
-            if (storm_colors.has_bg) {
-                vp.colors.bg = storm_colors.bg;
-            }
-            if (!glow_scene || scene_add_frame(glow_scene, input_symbol, cfg->text_glow_time, &vp) != 0) {
-                rc = -1;
-            }
-        }
-        if (rc == 0 && dynamic) {
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors = storm_colors;
-            if (!glow_scene || scene_add_frame(glow_scene, input_symbol, cfg->text_glow_time, &vp) != 0) {
-                rc = -1;
-            }
-        }
-        gradient_free(&glow_fg_gradient);
-
-        // fade before storm scene
-        const char *fade_scn = animation_new_scene(&ctx->terminal.arena.items[id].animation, false, false,
-                                                   SYNC_DISTANCE, false, ease, "fade", uses_pre);
-        Scene *fade_scene =
-            fade_scn ? (Scene *)om_get(&ctx->terminal.arena.items[id].animation.scenes, fade_scn) : NULL;
-        if (rc == 0) {
-            if (dynamic) {
-                if (add_color_pair_gradient_frames(fade_scene, input_symbol, &visible_colors, &storm_colors, 7, 12) !=
-                    0) {
-                    rc = -1;
-                }
-                if (rc == 0) {
-                    VisualParams vp;
-                    memset(&vp, 0, sizeof(vp));
-                    vp.has_colors = true;
-                    vp.colors = storm_colors;
-                    if (!fade_scene || scene_add_frame(fade_scene, input_symbol, 12, &vp) != 0) {
-                        rc = -1;
-                    }
-                }
-            } else {
-                Color stops[2] = {visible_colors.fg, storm_colors.fg};
-                Gradient fade_gradient;
-                if (gradient_with_steps(stops, 2, 7, false, &fade_gradient) != 0) {
-                    rc = -1;
-                } else {
-                    for (size_t j = 0; j < fade_gradient.len && rc == 0; j++) {
-                        VisualParams vp;
-                        memset(&vp, 0, sizeof(vp));
-                        vp.has_colors = true;
-                        vp.colors.has_fg = true;
-                        vp.colors.fg = fade_gradient.spectrum[j];
-                        if (!fade_scene || scene_add_frame(fade_scene, input_symbol, 12, &vp) != 0) {
-                            rc = -1;
-                        }
-                    }
-                    gradient_free(&fade_gradient);
-                }
-            }
-        }
-
-        // unfade scene
-        const char *unfade_scn = animation_new_scene(&ctx->terminal.arena.items[id].animation, false, false,
-                                                     SYNC_DISTANCE, false, ease, "unfade", uses_pre);
-        Scene *unfade_scene =
-            unfade_scn ? (Scene *)om_get(&ctx->terminal.arena.items[id].animation.scenes, unfade_scn) : NULL;
-        if (rc == 0) {
-            if (dynamic) {
-                if (add_color_pair_gradient_frames(unfade_scene, input_symbol, &storm_colors, &visible_colors, 7,
-                                                   12) != 0) {
-                    rc = -1;
-                }
-                if (rc == 0) {
-                    VisualParams vp;
-                    memset(&vp, 0, sizeof(vp));
-                    vp.has_colors = true;
-                    vp.colors = visible_colors;
-                    if (!unfade_scene || scene_add_frame(unfade_scene, input_symbol, 12, &vp) != 0) {
-                        rc = -1;
-                    }
-                }
-                if (rc == 0 && !colorpair_eq(&restore_colors, &visible_colors)) {
-                    VisualParams vp;
-                    memset(&vp, 0, sizeof(vp));
-                    vp.has_colors = true;
-                    vp.colors = restore_colors;
-                    if (!unfade_scene || scene_add_frame(unfade_scene, input_symbol, 12, &vp) != 0) {
-                        rc = -1;
-                    }
-                }
-            } else {
-                Color stops[2] = {visible_colors.fg, storm_colors.fg};
-                Gradient unfade_gradient;
-                if (gradient_with_steps(stops, 2, 7, false, &unfade_gradient) != 0) {
-                    rc = -1;
-                } else {
-                    for (size_t j = unfade_gradient.len; j > 0 && rc == 0; j--) {
-                        VisualParams vp;
-                        memset(&vp, 0, sizeof(vp));
-                        vp.has_colors = true;
-                        vp.colors.has_fg = true;
-                        vp.colors.fg = unfade_gradient.spectrum[j - 1];
-                        if (!unfade_scene || scene_add_frame(unfade_scene, input_symbol, 12, &vp) != 0) {
-                            rc = -1;
-                        }
-                    }
-                    gradient_free(&unfade_gradient);
-                }
-            }
-        }
-
-        // lightning flash scene
-        Color lightning_flash_color = color_adjust_brightness(&visible_colors.fg, 1.7);
-        Color flash_stops[2] = {storm_colors.fg, lightning_flash_color};
-        Gradient flash_gradient;
-        if (rc == 0 && gradient_with_steps(flash_stops, 2, 7, true, &flash_gradient) != 0) {
-            rc = -1;
-        }
-        if (rc == 0) {
-            const char *strike_scn = animation_new_scene(&ctx->terminal.arena.items[id].animation, false, false,
-                                                         SYNC_DISTANCE, false, ease, "flash", uses_pre);
-            Scene *strike_scene =
-                strike_scn ? (Scene *)om_get(&ctx->terminal.arena.items[id].animation.scenes, strike_scn) : NULL;
-            for (size_t j = 0; j < flash_gradient.len && rc == 0; j++) {
-                VisualParams vp;
-                memset(&vp, 0, sizeof(vp));
-                vp.has_colors = true;
-                vp.colors.has_fg = true;
-                vp.colors.fg = flash_gradient.spectrum[j];
-                vp.colors.has_bg = storm_colors.has_bg;
-                if (storm_colors.has_bg) {
-                    vp.colors.bg = storm_colors.bg;
-                }
-                if (!strike_scene || scene_add_frame(strike_scene, input_symbol, 6, &vp) != 0) {
-                    rc = -1;
-                }
-            }
-            gradient_free(&flash_gradient);
-        }
-
-        if (rc == 0) {
-            terminal_set_character_visibility(&ctx->terminal, id, true);
-        }
-    }
-
-    // reference character callback: signals the pre-storm fade completed
-    if (rc == 0 && all_len > 0) {
-        CallerKey caller;
-        memset(&caller, 0, sizeof(caller));
-        caller.kind = CALLER_SCENE;
-        caller.id = "fade";
-        EventAction action;
-        memset(&action, 0, sizeof(action));
-        action.kind = ACTION_CALLBACK;
-        action.cb.id = CB_FADE_COMPLETE;
-        if (engine_register_event(ctx, all_chars[0], EVENT_SCENE_COMPLETE, &caller, &action) != 0) {
-            rc = -1;
-        }
-    }
-
-    free(all_chars);
+    int rc = thunderstorm_build_text(st, ctx, &final_gradient_mapping);
     coordcolormap_free(&final_gradient_mapping);
     gradient_free(&final_gradient);
     return rc;
@@ -1006,12 +1097,12 @@ static int thunderstorm_build(Effect *self, EngineCtx *ctx) {
 
 static const char *thunderstorm_next_frame(Effect *self, EngineCtx *ctx) {
     Thunderstorm *st = self->state;
-    if (ac_is_empty(&ctx->active_characters) && st->phase == PHASE_COMPLETE) {
+    if (ac_is_empty(&ctx->active_characters) && !text_busy(&st->text) && st->phase == PHASE_COMPLETE) {
         return NULL;
     }
     switch (st->phase) {
         case PHASE_PRE_STORM:
-            thunderstorm_text_scene(self, ctx, "fade");
+            text_play(st, TEXT_FADE);
             st->phase = PHASE_WAITING;
             break;
         case PHASE_STORM:
@@ -1023,13 +1114,9 @@ static const char *thunderstorm_next_frame(Effect *self, EngineCtx *ctx) {
             if (st->strike_in_progress) {
                 step_lightning_strike(self, ctx);
             }
-            for (size_t i = 0; i < st->pending_glow_chars_len; i++) {
-                ac_insert(&ctx->active_characters, st->pending_glow_chars[i]);
-            }
-            st->pending_glow_chars_len = 0;
             if (clock_now_monotonic(&ctx->clock) - st->storm_start_time >= (double)st->config.storm_time &&
                 !st->strike_in_progress) {
-                thunderstorm_text_scene(self, ctx, "unfade");
+                text_play(st, TEXT_UNFADE);
                 st->phase = PHASE_COMPLETE;
             }
             break;
@@ -1037,28 +1124,26 @@ static const char *thunderstorm_next_frame(Effect *self, EngineCtx *ctx) {
         case PHASE_COMPLETE:
             break;
     }
+    if (text_tick(st, &ctx->terminal) && st->text.scene == TEXT_FADE) {
+        // fade_complete
+        st->phase = PHASE_STORM;
+        st->storm_start_time = clock_now_monotonic(&ctx->clock);
+    }
     engine_update(ctx, self);
+    text_draw_over(&st->text, &ctx->terminal);
     return engine_frame(ctx);
 }
 
 static void thunderstorm_callback(Effect *self, EngineCtx *ctx, CharId character, const EffectCallback *cb) {
     Thunderstorm *st = self->state;
     switch (cb->id) {
-        case CB_FADE_COMPLETE:
-            st->phase = PHASE_STORM;
-            st->storm_start_time = clock_now_monotonic(&ctx->clock);
-            break;
         case CB_HIDE_CHARACTER:
             terminal_set_character_visibility(&ctx->terminal, character, false);
             break;
         case CB_MAKE_CHAR_GLOW: {
             Coord coord = ctx->terminal.arena.items[character].motion.current_coord;
             CharId input_char = terminal_get_character_by_input_coord(&ctx->terminal, coord);
-            if (input_char != CHAR_ID_NONE && ctx->terminal.arena.items[input_char].is_visible) {
-                engine_activate_scene(ctx, self, input_char, "glow");
-                idvec_push(&st->pending_glow_chars, &st->pending_glow_chars_len, &st->pending_glow_chars_cap,
-                           input_char);
-            }
+            if (input_char != CHAR_ID_NONE) text_glow(st, &ctx->terminal, input_char);
             break;
         }
         case CB_RETURN_STRIKE_TO_POOL:
@@ -1096,7 +1181,7 @@ static void thunderstorm_destroy(Effect *self) {
     free(st->pending_strike_chars);
     free(st->available_strike_chars);
     free(st->active_strike_chars);
-    free(st->pending_glow_chars);
+    text_free(&st->text);
     free(st);
     free(self);
 }

@@ -109,6 +109,7 @@ void effect_callback_free(EffectCallback *cb) {
 void effect_callback_copy(EffectCallback *dst, const EffectCallback *src) {
     dst->id = src->id;
     dst->args_len = src->args_len;
+    dst->own_character_only = src->own_character_only;
     dst->args = NULL;
     if (src->args_len) {
         dst->args = malloc(src->args_len * sizeof(CallbackValue));
@@ -181,7 +182,7 @@ static size_t *event_index(const EventHandler *h) {
 static void index_entry(EventHandler *h, size_t entry) {
     if (h->len < 8) return;
     size_t *index = event_index(h);
-    size_t capacity = h->cap * 2;
+    size_t capacity = (size_t)h->cap * 2;
     if (h->len == 8 || h->len == h->cap / 2 + 1) {
         // The table moves when entries grow. Rebuild it from stable indices,
         // including the new entry, without changing dispatch order.
@@ -229,6 +230,17 @@ static bool action_equal(const EventAction *a, const EventAction *b) {
 }
 
 int event_handler_push(EventHandler *h, Event event, const CallerKey *caller, const EventAction *action) {
+    // Effects build keys from names alone. Resolving the handle first lets the
+    // lookup use the index instead of comparing names along the whole list.
+    CallerKey resolved = *caller;
+    if (resolved.kind == CALLER_WAYPOINT) {
+        if (!resolved.waypoint.waypoint_handle) {
+            resolved.waypoint.waypoint_handle = strtab_handle(resolved.waypoint.waypoint_id);
+        }
+    } else if (!resolved.id_handle) {
+        resolved.id_handle = strtab_handle(resolved.id);
+    }
+    caller = &resolved;
     RegisteredEvent *entry = find_entry(h, event, caller);
     if (entry) {
         for (size_t i = 0; i < entry->actions_len; i++) {
@@ -237,7 +249,7 @@ int event_handler_push(EventHandler *h, Event event, const CallerKey *caller, co
             }
         }
         if (entry->actions_len == entry->actions_cap) {
-            size_t cap = entry->actions_cap ? entry->actions_cap * 2 : 4;
+            size_t cap = entry->actions_cap ? entry->actions_cap * 2 : 2;
             EventAction *grown = realloc(entry->actions, cap * sizeof(EventAction));
             if (!grown) {
                 return -1;
@@ -248,7 +260,8 @@ int event_handler_push(EventHandler *h, Event event, const CallerKey *caller, co
         event_action_copy(&entry->actions[entry->actions_len++], action);
     } else {
         if (h->len == h->cap) {
-            size_t cap = h->cap ? h->cap * 2 : 8;
+            // Most characters register one or two; the busy ones go straight on.
+            uint32_t cap = h->cap == 0 ? 2 : h->cap < 8 ? 8 : h->cap * 2;
             RegisteredEvent *grown = realloc(h->entries, cap * (sizeof(RegisteredEvent) + 2 * sizeof(size_t)));
             if (!grown) {
                 return -1;
@@ -260,8 +273,8 @@ int event_handler_push(EventHandler *h, Event event, const CallerKey *caller, co
         memset(e, 0, sizeof(*e));
         e->event = event;
         caller_key_copy(&e->caller, caller);
-        e->actions = malloc(4 * sizeof(EventAction));
-        e->actions_cap = 4;
+        e->actions = malloc(2 * sizeof(EventAction));
+        e->actions_cap = 2;
         e->actions_len = 0;
         event_action_copy(&e->actions[e->actions_len++], action);
         index_entry(h, h->len - 1);
@@ -276,7 +289,7 @@ long event_handler_actions_index(const EventHandler *h, Event event, const Calle
     }
     if (h->len >= 8 && caller_handle(caller)) {
         const size_t *index = event_index(h);
-        size_t mask = h->cap * 2 - 1;
+        size_t mask = (size_t)h->cap * 2 - 1;
         size_t slot = event_slot(event, caller, mask);
         while (index[slot]) {
             size_t i = index[slot] - 1;

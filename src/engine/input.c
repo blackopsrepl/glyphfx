@@ -168,18 +168,48 @@ static int err_invalid_color(PreprocessError *err, const char *message) {
     return -1;
 }
 
-static CharId build_character(Arena *arena, uint32_t *next_character_id, ColorFrequency *freq,
-                              const TerminalConfig *config, const char *symbol, const ActiveState *state,
+// Characters ready to copy, one per symbol, by its code point's low bits.
+#define FRESH_SLOTS 128u
+typedef struct {
+    EffectCharacter *items;  // input_symbol is NULL in an unused one
+    const TerminalConfig *config;
+} FreshCharacters;
+
+static bool fresh_init(FreshCharacters *f, const TerminalConfig *config) {
+    f->items = calloc(FRESH_SLOTS, sizeof(EffectCharacter));
+    f->config = config;
+    return f->items != NULL;
+}
+
+static const EffectCharacter *fresh_get(FreshCharacters *f, const char *symbol, uint32_t code_point) {
+    EffectCharacter *ch = &f->items[code_point % FRESH_SLOTS];
+    if (!ch->input_symbol || strcmp(ch->input_symbol, symbol) != 0) {
+        character_template(ch, symbol);
+        ch->animation.no_color = f->config->no_color;
+        ch->animation.use_xterm_colors = f->config->xterm_colors;
+        ch->animation.existing_color_handling = f->config->existing_color_handling;
+        ch->uses_input_preexisting_colors = true;
+        if (f->config->existing_color_handling == EXISTING_COLOR_ALWAYS) {
+            animation_set_appearance(&ch->animation, true, NULL, NULL);
+        }
+    }
+    return ch;
+}
+
+static CharId build_character(Arena *arena, uint32_t *next_character_id, const EffectCharacter *fresh,
                               PreprocessError *err) {
     CharId id = arena_alloc(arena);
     if (id == CHAR_ID_NONE) {
         err_invalid_color(err, "out of memory");
         return CHAR_ID_NONE;
     }
-    EffectCharacter *ch = &arena->items[id];
-    character_init(ch, *next_character_id, symbol, 0, 0);
+    character_copy(&arena->items[id], fresh, *next_character_id, 0, 0);
     (*next_character_id)++;
+    return id;
+}
 
+// Gives a character the colours and weight its input text was written in.
+static void apply_state(EffectCharacter *ch, ColorFrequency *freq, const ActiveState *state) {
     if (state->fg_sequence[0] != '\0' && state->has_fg_color) {
         ch->has_input_fg_seq = true;
         ch->input_ansi_fg_sequence = malloc(strlen(state->fg_sequence) + 1);
@@ -201,14 +231,9 @@ static CharId build_character(Arena *arena, uint32_t *next_character_id, ColorFr
         ch->animation.input_bg_color = state->bg_color;
     }
     ch->animation.input_bold = state->bold;
-    ch->animation.no_color = config->no_color;
-    ch->animation.use_xterm_colors = config->xterm_colors;
-    ch->animation.existing_color_handling = config->existing_color_handling;
-    ch->uses_input_preexisting_colors = true;
     if (ch->animation.existing_color_handling == EXISTING_COLOR_ALWAYS) {
         animation_set_appearance(&ch->animation, true, NULL, NULL);
     }
-    return id;
 }
 
 static int parse_csi_parameters(const char *text, int64_t **out, size_t *out_n) {
@@ -602,18 +627,11 @@ static bool input_is_plain_ascii(const char *s, size_t len) {
 }
 
 // Fast path for plain ASCII. Mirrors preprocess_input's observable sequence
-// exactly: characters built in input order (state = default, like the
-// generic loop with no SGR), then gap cells filled row-major with
-// empty_state during materialization, per-row trailing-space trim, trailing
+// exactly: characters built in input order (like the generic
+// loop with no SGR), then gap cells filled row-major during materialization, per-row trailing-space trim, trailing
 // empty-row trim, and the same one-space fallback for empty content.
-static int preprocess_plain_ascii(Arena *arena, uint32_t *next_character_id, ColorFrequency *freq,
-                                  const TerminalConfig *config, const char *input_data, size_t len,
-                                  CharIdRows *out, PreprocessError *err) {
-    ActiveState state;
-    ActiveState empty_state;
-    active_state_default(&state);
-    active_state_default(&empty_state);
-
+static int preprocess_plain_ascii(Arena *arena, uint32_t *next_character_id, FreshCharacters *fresh,
+                                  const char *input_data, size_t len, CharIdRows *out, PreprocessError *err) {
     // Scan 1: row starts, newline count (max_row), widest row (max_column).
     size_t nrows = 1;
     size_t max_cols = 0;
@@ -654,13 +672,14 @@ static int preprocess_plain_ascii(Arena *arena, uint32_t *next_character_id, Col
             continue;
         }
         char sym[2] = {c, '\0'};
-        CharId id = build_character(arena, next_character_id, freq, config, sym, &state, err);
+        CharId id = build_character(arena, next_character_id, fresh_get(fresh, sym, (uint32_t)c), err);
         if (id == CHAR_ID_NONE) {
             return -1;
         }
     }
 
-    // Pass 2: materialize rows, gaps row-major with empty_state.
+    // Pass 2: materialize rows, gaps row-major.
+    const EffectCharacter *space = fresh_get(fresh, " ", ' ');
     out->rows = calloc(row_count, sizeof(CharIdRow));
     if (!out->rows) {
         return err_invalid_color(err, "out of memory");
@@ -683,7 +702,7 @@ static int preprocess_plain_ascii(Arena *arena, uint32_t *next_character_id, Col
             if (cidx < row_w) {
                 id = first + (CharId)(off + cidx);
             } else {
-                id = build_character(arena, next_character_id, freq, config, " ", &empty_state, err);
+                id = build_character(arena, next_character_id, space, err);
                 if (id == CHAR_ID_NONE) {
                     free(line.items);
                     rc = -1;
@@ -699,7 +718,8 @@ static int preprocess_plain_ascii(Arena *arena, uint32_t *next_character_id, Col
         while (line.len > 0) {
             CharId last = line.items[line.len - 1];
             EffectCharacter *ch = &arena->items[last];
-            if (strcmp(ch->input_symbol, " ") == 0 && !ch->animation.has_input_fg && !ch->animation.has_input_bg) {
+            if (ch->input_symbol == space->input_symbol && !ch->animation.has_input_fg &&
+                !ch->animation.has_input_bg) {
                 line.len--;
             } else {
                 break;
@@ -717,7 +737,7 @@ static int preprocess_plain_ascii(Arena *arena, uint32_t *next_character_id, Col
     }
 
     if (out->len == 0) {
-        CharId id = build_character(arena, next_character_id, freq, config, " ", &state, err);
+        CharId id = build_character(arena, next_character_id, space, err);
         if (id == CHAR_ID_NONE) {
             charidrows_free(out);
             return -1;
@@ -741,15 +761,21 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
     err->message[0] = '\0';
     err->sequence[0] = '\0';
 
+    FreshCharacters fresh;
+    if (!fresh_init(&fresh, config)) return err_invalid_color(err, "out of memory");
     size_t input_len = strlen(input_data);
     if (input_is_plain_ascii(input_data, input_len)) {
-        int rc = preprocess_plain_ascii(arena, next_character_id, freq, config, input_data, input_len, out, err);
-        if (rc != 1) return rc;
+        int rc = preprocess_plain_ascii(arena, next_character_id, &fresh, input_data, input_len, out, err);
+        if (rc != 1) {
+            free(fresh.items);
+            return rc;
+        }
     }
 
     uint32_t *chars = NULL;
     size_t nchars = 0;
     if (utf8_decode_strict(input_data, input_len, &chars, &nchars, NULL) != 0) {
+        free(fresh.items);
         return err_invalid_color(err, "invalid UTF-8 input");
     }
 
@@ -757,8 +783,7 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
     screen_init(&screen);
     ActiveState state;
     active_state_default(&state);
-    ActiveState empty_state;
-    active_state_default(&empty_state);
+    bool styled = false;  // state differs from the default
 
     int64_t row = 0;
     int64_t column = 0;
@@ -767,6 +792,8 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
     size_t i = 0;
     int rc = 0;
     StrBuf seq;
+    StrBuf encoded;
+    sb_init(&encoded);
 
     while (i < nchars) {
         uint32_t c = chars[i];
@@ -796,6 +823,7 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
                 }
                 if (final_byte == 'm') {
                     rc = apply_sgr_sequence(sequence, params, &state, err);
+                    styled = state.fg_sequence[0] || state.bg_sequence[0] || state.bold;
                     sb_free(&seq);
                     if (rc != 0) {
                         goto cleanup;
@@ -840,25 +868,18 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
                 int64_t rem = column % tw;
                 count = tw - rem;
             } else {
-                symbol[0] = '\0';
-                StrBuf tmp;
-                sb_init(&tmp);
-                sb_append_cp(&tmp, c);
-                size_t slen = strlen(tmp.data ? tmp.data : "");
-                if (slen >= sizeof(symbol)) {
-                    slen = sizeof(symbol) - 1;
-                }
-                memcpy(symbol, tmp.data ? tmp.data : "", slen);
-                symbol[slen] = '\0';
-                sb_free(&tmp);
+                sb_clear(&encoded);
+                sb_append_cp(&encoded, c);
+                memcpy(symbol, encoded.data, encoded.len + 1);  // four bytes at most
                 count = 1;
             }
             for (int64_t k = 0; k < count; k++) {
-                CharId id = build_character(arena, next_character_id, freq, config, symbol, &state, err);
+                CharId id = build_character(arena, next_character_id, fresh_get(&fresh, symbol, c), err);
                 if (id == CHAR_ID_NONE) {
                     rc = -1;
                     goto cleanup;
                 }
+                if (styled) apply_state(&arena->items[id], freq, &state);
                 screen_insert(&screen, coord_key(row, column), id);
                 if (row > max_row) max_row = row;
                 if (column > max_column) max_column = column;
@@ -871,6 +892,7 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
     // Materialize rows top-first, building space chars for empty cells.
     size_t row_count = (size_t)(max_row + 1);
     size_t col_count = (size_t)(max_column + 1);
+    const EffectCharacter *space = fresh_get(&fresh, " ", ' ');
     out->rows = calloc(row_count, sizeof(CharIdRow));
     out->len = 0;
     for (size_t r = 0; r < row_count; r++) {
@@ -880,7 +902,7 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
         for (size_t cidx = 0; cidx < col_count; cidx++) {
             CharId id = screen_get(&screen, coord_key((int64_t)r, (int64_t)cidx));
             if (id == CHAR_ID_NONE) {
-                id = build_character(arena, next_character_id, freq, config, " ", &empty_state, err);
+                id = build_character(arena, next_character_id, space, err);
                 if (id == CHAR_ID_NONE) {
                     free(line.items);
                     rc = -1;
@@ -892,7 +914,8 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
         while (line.len > 0) {
             CharId last = line.items[line.len - 1];
             EffectCharacter *ch = &arena->items[last];
-            if (strcmp(ch->input_symbol, " ") == 0 && !ch->animation.has_input_fg && !ch->animation.has_input_bg) {
+            if (ch->input_symbol == space->input_symbol && !ch->animation.has_input_fg &&
+                !ch->animation.has_input_bg) {
                 line.len--;
             } else {
                 break;
@@ -906,11 +929,12 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
     }
 
     if (out->len == 0) {
-        CharId id = build_character(arena, next_character_id, freq, config, " ", &state, err);
+        CharId id = build_character(arena, next_character_id, space, err);
         if (id == CHAR_ID_NONE) {
             rc = -1;
             goto cleanup;
         }
+        if (styled) apply_state(&arena->items[id], freq, &state);
         out->rows = realloc(out->rows, sizeof(CharIdRow));
         out->rows[0].items = malloc(sizeof(CharId));
         out->rows[0].items[0] = id;
@@ -919,6 +943,8 @@ int preprocess_input(Arena *arena, uint32_t *next_character_id, ColorFrequency *
     }
 
 cleanup:
+    free(fresh.items);
+    sb_free(&encoded);
     free(chars);
     screen_free(&screen);
     if (rc != 0) {

@@ -8,12 +8,17 @@
 #include "engine/animation.h"
 #include "engine/canvas.h"
 #include "engine/ctx.h"
+#include "engine/flock.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
+
+#define SCATTERED_HOLD 25
 
 typedef struct {
     ScatteredConfig config;
     int64_t initial_hold_frames;
+    bool flocking;  // the characters fly as a flock, not through the engine
+    Flock flock;
 } Scattered;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -63,6 +68,31 @@ void scattered_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
+static Coord scattered_start(EngineCtx *ctx) {
+    if (ctx->terminal.canvas.right < 2 || ctx->terminal.canvas.top < 2) {
+        return coord_new(1, 1);
+    }
+    return canvas_random_coord(&ctx->terminal.canvas, &ctx->rng, false, false);
+}
+
+static int scattered_build_flock(Scattered *st, EngineCtx *ctx, const CharId *characters, size_t n,
+                                 const CoordColorMap *mapping, Color first) {
+    const ScatteredConfig *cfg = &st->config;
+    st->flocking = true;
+    int rc = flock_init(&st->flock, ctx, &cfg->movement_easing, first, 0, true);
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        Coord home = ctx->terminal.arena.items[characters[i]].input_coord;
+        Color final_fg;
+        memset(&final_fg, 0, sizeof(final_fg));
+        const Color *cc = coordcolormap_get(mapping, home);
+        if (cc) final_fg = *cc;
+        Coord start = scattered_start(ctx);
+        rc = flock_dress(&st->flock, ctx, characters[i], &final_fg);
+        if (rc == 0) rc = flock_launch(&st->flock, characters[i], start, home, cfg->movement_speed);
+    }
+    return rc;
+}
+
 static int scattered_build(Effect *self, EngineCtx *ctx) {
     Scattered *st = self->state;
     ScatteredConfig *cfg = &st->config;
@@ -91,7 +121,12 @@ static int scattered_build(Effect *self, EngineCtx *ctx) {
     memset(&no_ease, 0, sizeof(no_ease));
 
     int rc = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
+    // A scene refuses frames without a duration.
+    if (cfg->final_gradient_frames > 0 && cfg->final_gradient_frames <= INT32_MAX &&
+        flock_fits(ctx, characters, n, cfg->movement_speed)) {
+        rc = scattered_build_flock(st, ctx, characters, n, &mapping, final_gradient.spectrum[0]);
+    }
+    for (size_t i = 0; i < n && rc == 0 && !st->flocking; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
         bool has_input_fg = ch->animation.has_input_fg;
@@ -117,12 +152,7 @@ static int scattered_build(Effect *self, EngineCtx *ctx) {
             }
         }
 
-        Coord start_coord;
-        if (ctx->terminal.canvas.right < 2 || ctx->terminal.canvas.top < 2) {
-            start_coord = coord_new(1, 1);
-        } else {
-            start_coord = canvas_random_coord(&ctx->terminal.canvas, &ctx->rng, false, false);
-        }
+        Coord start_coord = scattered_start(ctx);
 
         motion_set_coordinate(&ctx->terminal.arena.items[id].motion, start_coord);
         const char *path_id = NULL;
@@ -197,12 +227,21 @@ static int scattered_build(Effect *self, EngineCtx *ctx) {
     free(characters);
     coordcolormap_free(&mapping);
     gradient_free(&final_gradient);
-    st->initial_hold_frames = 25;
+    st->initial_hold_frames = SCATTERED_HOLD;
     return rc;
 }
 
 static const char *scattered_next_frame(Effect *self, EngineCtx *ctx) {
     Scattered *st = self->state;
+    if (st->flocking) {
+        if (!flock_busy(&st->flock)) return NULL;
+        if (st->initial_hold_frames == 0) {
+            flock_tick(&st->flock, ctx);
+        } else if (st->initial_hold_frames-- == SCATTERED_HOLD) {
+            flock_show(&st->flock, ctx);
+        }
+        return engine_frame(ctx);
+    }
     if (!ac_is_empty(&ctx->active_characters)) {
         if (st->initial_hold_frames != 0) {
             st->initial_hold_frames -= 1;
@@ -219,6 +258,7 @@ static void scattered_destroy(Effect *self) {
     if (!st) {
         return;
     }
+    flock_free(&st->flock);
     free(st);
     free(self);
 }

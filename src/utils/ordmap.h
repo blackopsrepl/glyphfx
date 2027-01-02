@@ -9,32 +9,38 @@
 #include <stdint.h>
 
 typedef struct {
-    char *key;      // owned
-    uint64_t hash;  // cached hash of key, compared before strcmp
+    const char *key;  // interned, so its hash sits beside its text (utils/strtab.h)
     void *value;
 } OrdEntry;
 
-// Small maps (a character's scenes and paths hold a handful of entries) keep
-// their storage inline, so creating one costs no allocation and the entries sit
-// next to the owner. Larger maps move to the heap on first overflow. Once a map
+// Every character holds two maps, mostly of no or one entry, so a map is small
+// and keeps its first entry inline. Larger maps move to the heap. Once a map
 // holds OM_INDEX_MIN keys, an open-addressing index of slot numbers is kept in
 // the tail of the same heap block (sized from `cap`, so the struct itself never
 // grows); small maps keep the linear scan, which is cheaper for a handful of
 // entries. The owner may move (the character arena reallocs), so no
-// self-pointer is stored: `heap` is NULL while the inline buffer is in use.
-#define OM_INLINE 2
+// self-pointer is stored: `cap` says which storage is in use.
+#define OM_INLINE 1
 #define OM_INDEX_MIN 14
 
 typedef struct {
-    OrdEntry *heap;
-    size_t len;
-    size_t cap;
-    OrdEntry inline_entries[OM_INLINE];
+    union {
+        OrdEntry one;    // cap <= OM_INLINE
+        OrdEntry *heap;  // above it
+    } at;
+    uint32_t len;
+    uint32_t cap;
 } OrdMap;
+
+static inline const OrdEntry *om_entries(const OrdMap *m) {
+    return m->cap > OM_INLINE ? m->at.heap : &m->at.one;
+}
 
 void om_init(OrdMap *m);
 void om_free(OrdMap *m);
-size_t om_len(const OrdMap *m);
+static inline size_t om_len(const OrdMap *m) {
+    return m->len;
+}
 bool om_contains(const OrdMap *m, const char *key);
 // Index of key, or -1.
 long om_slot(const OrdMap *m, const char *key);
@@ -48,8 +54,12 @@ void om_insert(OrdMap *m, const char *key, void *value);
 // om_insert for a name strtab_intern returned.
 void om_insert_interned(OrdMap *m, const char *key, void *value);
 void om_set_at(OrdMap *m, size_t slot, void *value);
-const char *om_key_at(const OrdMap *m, size_t slot);
-void *om_value_at(const OrdMap *m, size_t slot);
+static inline const char *om_key_at(const OrdMap *m, size_t slot) {
+    return slot < m->len ? om_entries(m)[slot].key : NULL;
+}
+static inline void *om_value_at(const OrdMap *m, size_t slot) {
+    return slot < m->len ? om_entries(m)[slot].value : NULL;
+}
 void om_clear(OrdMap *m);
 
 #endif

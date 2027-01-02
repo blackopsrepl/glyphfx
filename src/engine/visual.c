@@ -18,9 +18,10 @@
 
 // Offsets must fit the handle's 24 bits; the pool is one mapping that never
 // moves, so a handle stays valid for the run.
-#define POOL_LIMIT 0x00ffff00u
+#define POOL_FIRST 32u  // after the space an empty cell prints
+#define POOL_LIMIT (0x00ffff00u + POOL_FIRST)
 #define POOL_RESERVE (POOL_LIMIT + 4096u)
-#define TABLE_INITIAL (1u << 15)
+#define TABLE_INITIAL (1u << 11)
 
 // Header, before a visual's bytes: [0,8) interned symbol pointer; [8] dim;
 // [9] attribute bits; [12,44) the logical ColorPair, each colour packed as
@@ -43,30 +44,34 @@
 const char *g_visual_pool;
 
 typedef struct {
-    uint32_t handle;  // low half: pool offset | len<<24; 0 = empty entry
-    uint64_t hash;    // high half: the header's hash
+    uint32_t handle;  // pool offset | len<<24; 0 = empty entry
+    uint32_t hash;    // the header's hash, low half
 } VisEntry;
 
 static VisEntry *g_table;
 static uint32_t g_table_mask;
 static uint32_t g_table_used;
 static uint32_t g_pool_top;  // next free offset (header-aligned)
+static uint32_t g_longest;
 static char *g_hdr;          // scratch header being keyed
 static char *g_fmt;          // scratch formatted bytes
 static size_t g_fmt_cap;
 static bool g_ready;
 
-#define APPEARANCE_INITIAL 4096u
+#define APPEARANCE_INITIAL 1024u
 #define APPEARANCE_WORDS 3u
 typedef struct {
     uint64_t key[APPEARANCE_WORDS];
     VisualHandle handle;
 } AppearanceEntry;
-// Open-addressed and growable: a restyle hit never falls back to building
-// VisualParams because an unrelated appearance evicted it.
+// Kept in the order they were made, so they fill whole pages, and found through
+// an open-addressed index of places plus 1. Nothing is ever evicted: a restyle
+// hit never falls back to building VisualParams.
 static AppearanceEntry *g_appearances;
-static uint32_t g_appearance_mask;
 static uint32_t g_appearance_used;
+static uint32_t g_appearance_cap;
+static uint32_t *g_appearance_index;
+static uint32_t g_appearance_mask;
 
 static void visual_table_alloc(uint32_t capacity);
 
@@ -91,6 +96,9 @@ void visual_init(void) {
         visual_oom();
     }
 #endif
+    ((char *)g_visual_pool)[0] = ' ';
+    g_pool_top = POOL_FIRST;
+    g_longest = 1;
     visual_table_alloc(TABLE_INITIAL);
     g_hdr = calloc(1, VH_SIZE);
     if (!g_hdr) {
@@ -101,12 +109,11 @@ void visual_init(void) {
     if (!g_hdr || !g_fmt) {
         visual_oom();
     }
-    g_appearances = calloc(APPEARANCE_INITIAL, sizeof(*g_appearances));
-    if (!g_appearances) {
+    g_appearance_index = calloc(APPEARANCE_INITIAL, sizeof(*g_appearance_index));
+    if (!g_appearance_index) {
         visual_oom();
     }
     g_appearance_mask = APPEARANCE_INITIAL - 1;
-    g_appearance_used = 0;
     g_ready = true;
 }
 
@@ -128,9 +135,12 @@ void visual_free(void) {
     g_table_used = 0;
     g_pool_top = 0;
     free(g_appearances);
+    free(g_appearance_index);
     g_appearances = NULL;
-    g_appearance_mask = 0;
+    g_appearance_index = NULL;
     g_appearance_used = 0;
+    g_appearance_cap = 0;
+    g_appearance_mask = 0;
     g_ready = false;
 }
 
@@ -225,6 +235,23 @@ static inline char *pool_header(uint32_t offset) {
     return (char *)g_visual_pool + offset - VH_SIZE;
 }
 
+// A record for a visual of len bytes, or 0 when the pool is exhausted.
+static VisualHandle pool_add(size_t len) {
+    // The renderer copies whole 32 bytes, on another thread while this one adds
+    // the next record, so each record covers what is read for it.
+    uint32_t base = g_pool_top;
+    uint32_t need = (uint32_t)VH_SIZE + (((uint32_t)len + 31u) & ~31u);
+    if (!len) need += 32u;
+    if (base + need + VISUAL_SLACK > POOL_LIMIT) {
+        return 0;
+    }
+    g_pool_top = base + need;
+    if (len > g_longest) {
+        g_longest = (uint32_t)len;
+    }
+    return (VisualHandle)(base + VH_SIZE) | ((VisualHandle)len << VISUAL_LEN_SHIFT);
+}
+
 // Formats the visual's bytes into g_fmt and returns the length. The sequence is
 // the reference's: attributes, foreground code, background code, symbol, and a
 // reset only if anything preceded the symbol.
@@ -287,8 +314,8 @@ VisualHandle visual_make_symbol(SymbolId symbol, const struct VisualParams *p) {
         return 0;
     }
     key_build(p, symbol);
-    uint64_t hash = key_hash((const uint64_t *)g_hdr);
-    uint32_t i = (uint32_t)hash & g_table_mask;
+    uint32_t hash = (uint32_t)key_hash((const uint64_t *)g_hdr);
+    uint32_t i = hash & g_table_mask;
     for (;;) {
         VisEntry *e = &g_table[i];
         if (!e->handle) {
@@ -303,23 +330,15 @@ VisualHandle visual_make_symbol(SymbolId symbol, const struct VisualParams *p) {
     if (len > VISUAL_MAX) {
         len = VISUAL_MAX;
     }
-    uint32_t base = g_pool_top;
-    // Only the payload is owned by this record. The renderer may overread
-    // VISUAL_SLACK bytes, but those bytes can belong to following records: it
-    // discards everything past visual_len(). Keep the final overread mapped
-    // without reserving a fresh 128-byte payload AND slack for every glyph.
-    uint32_t need = ((uint32_t)VH_SIZE + (uint32_t)len + 15u) & ~15u;
-    if (base + need + VISUAL_SLACK > POOL_LIMIT) {
+    VisualHandle handle = pool_add(len);
+    if (!handle) {
         return 0;  // pool exhausted, faithfully
     }
-    char *rec = (char *)g_visual_pool + base;
+    char *rec = pool_header(handle & VISUAL_OFFSET_MASK);
     char *bytes = rec + VH_SIZE;
     logical_build(p, name);            // only on a miss
     memcpy(rec, g_hdr, VH_SIZE);
     memcpy(bytes, g_fmt, len);
-    memset(bytes + len, 0, VISUAL_SLACK);
-    VisualHandle handle = (VisualHandle)(base + VH_SIZE) | ((VisualHandle)len << VISUAL_LEN_SHIFT);
-    g_pool_top = base + need;
     g_table[i].handle = handle;
     g_table[i].hash = hash;
     g_table_used++;
@@ -335,7 +354,7 @@ VisualHandle visual_make_symbol(SymbolId symbol, const struct VisualParams *p) {
             if (!g_table[k].handle) {
                 continue;
             }
-            uint32_t j = (uint32_t)g_table[k].hash & mask;
+            uint32_t j = g_table[k].hash & mask;
             while (grown[j].handle) {
                 j = (j + 1) & mask;
             }
@@ -346,6 +365,36 @@ VisualHandle visual_make_symbol(SymbolId symbol, const struct VisualParams *p) {
         g_table_mask = mask;
     }
     return handle;
+}
+
+VisualHandle visual_with_symbol(VisualHandle like, SymbolId symbol) {
+    const char *name = strtab_name(symbol);
+    size_t symbol_len = strtab_length(symbol);
+    const char *from = pool_header(like & VISUAL_OFFSET_MASK);
+    const size_t reset = sizeof(ANSI_RESET_ALL) - 1;
+    size_t old_len = strlen(visual_symbol(like));
+    size_t len = visual_len(like);
+    // Codes before the symbol bring a reset after it.
+    size_t codes = len > old_len + reset ? len - old_len - reset : 0;
+    len = codes ? codes + symbol_len + reset : symbol_len;
+    VisualHandle handle = name && len <= VISUAL_MAX ? pool_add(len) : 0;
+    if (!handle) {
+        return 0;
+    }
+    char *rec = pool_header(handle & VISUAL_OFFSET_MASK);
+    char *bytes = rec + VH_SIZE;
+    uint64_t key = symbol;
+    memcpy(rec, from, VH_SIZE);
+    memcpy(rec, &key, sizeof(key));
+    memcpy(rec + VH_SYMBOL, &name, sizeof(name));
+    memcpy(bytes, from + VH_SIZE, codes);
+    memcpy(bytes + codes, name, symbol_len);
+    if (codes) memcpy(bytes + codes + symbol_len, ANSI_RESET_ALL, reset);
+    return handle;
+}
+
+uint32_t visual_longest(void) {
+    return g_longest;
 }
 
 VisualHandle visual_make(const char *symbol, const struct VisualParams *p) {
@@ -374,21 +423,35 @@ static uint64_t appearance_hash(const uint64_t *key) {
     return h;
 }
 
-static void appearance_grow(void) {
-    uint32_t capacity = (g_appearance_mask + 1) * 2;
-    AppearanceEntry *grown = calloc(capacity, sizeof(*grown));
-    if (!grown) {
+static void appearance_keep(const uint64_t *key, uint32_t slot, VisualHandle handle) {
+    if (g_appearance_used == g_appearance_cap) {
+        uint32_t cap = g_appearance_cap ? g_appearance_cap * 2 : APPEARANCE_INITIAL / 4;
+        AppearanceEntry *grown = realloc(g_appearances, cap * sizeof(*grown));
+        if (!grown) {
+            visual_oom();
+        }
+        g_appearances = grown;
+        g_appearance_cap = cap;
+    }
+    AppearanceEntry *entry = &g_appearances[g_appearance_used++];
+    memcpy(entry->key, key, sizeof(entry->key));
+    entry->handle = handle;
+    g_appearance_index[slot] = g_appearance_used;
+    if (g_appearance_used * 2 < g_appearance_mask + 1) {
+        return;
+    }
+    uint32_t mask = g_appearance_mask * 4 + 3;
+    uint32_t *index = calloc((size_t)mask + 1, sizeof(*index));
+    if (!index) {
         visual_oom();
     }
-    uint32_t mask = capacity - 1;
-    for (uint32_t i = 0; i <= g_appearance_mask; i++) {
-        if (!g_appearances[i].handle) continue;
-        uint32_t slot = (uint32_t)appearance_hash(g_appearances[i].key) & mask;
-        while (grown[slot].handle) slot = (slot + 1) & mask;
-        grown[slot] = g_appearances[i];
+    for (uint32_t i = 0; i < g_appearance_used; i++) {
+        uint32_t at = (uint32_t)appearance_hash(g_appearances[i].key) & mask;
+        while (index[at]) at = (at + 1) & mask;
+        index[at] = i + 1;
     }
-    free(g_appearances);
-    g_appearances = grown;
+    free(g_appearance_index);
+    g_appearance_index = index;
     g_appearance_mask = mask;
 }
 
@@ -410,10 +473,10 @@ VisualHandle visual_make_appearance_symbol(SymbolId symbol, const ColorPair *col
     if (colors->has_fg) key[1] = appearance_color_key(&colors->fg, &key[0], 37);
     if (colors->has_bg) key[2] = appearance_color_key(&colors->bg, &key[0], 50);
     uint32_t slot = (uint32_t)appearance_hash(key) & g_appearance_mask;
-    while (g_appearances[slot].handle) {
-        const uint64_t *probe = g_appearances[slot].key;
-        if (probe[0] == key[0] && probe[1] == key[1] && probe[2] == key[2]) {
-            return g_appearances[slot].handle;
+    for (uint32_t at; (at = g_appearance_index[slot]) != 0;) {
+        const AppearanceEntry *entry = &g_appearances[at - 1];
+        if (entry->key[0] == key[0] && entry->key[1] == key[1] && entry->key[2] == key[2]) {
+            return entry->handle;
         }
         slot = (slot + 1) & g_appearance_mask;
     }
@@ -436,12 +499,7 @@ VisualHandle visual_make_appearance_symbol(SymbolId symbol, const ColorPair *col
     }
     VisualHandle handle = visual_make_symbol(symbol, &params);
     if (handle) {
-        AppearanceEntry *entry = &g_appearances[slot];
-        memcpy(entry->key, key, sizeof(key));
-        entry->handle = handle;
-        if (++g_appearance_used * 2 >= g_appearance_mask + 1) {
-            appearance_grow();
-        }
+        appearance_keep(key, slot, handle);
     }
     return handle;
 }

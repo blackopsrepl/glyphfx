@@ -16,7 +16,30 @@ typedef struct {
     CharIdGrouping pending;
     size_t pending_head;
     FrameMemo *runs;  // scenes' frame lists, shared by the template pattern
+    // Every character plays the same wave and then a final gradient with the
+    // same timing, a group at a time. One character plays the wave in the
+    // engine; the looks it shows by age are painted for each group in turn.
+    bool shared;
+    CharId leader;
+    const Scene *leader_wave;
+    struct WaveCell *cells;   // the groups' characters, one group after another
+    size_t *group_ends;
+    size_t groups_len;
+    VisualHandle *looks;      // by age: what the leader showed
+    size_t looks_cap;
+    size_t wave_ticks;        // the age at which the final gradient starts; 0 = not known yet
+    size_t final_len;         // the longest final gradient
+    size_t frames;
 } Waves;
+
+typedef struct WaveCell {
+    uint32_t row;
+    uint32_t column;
+    const Frame *final;
+    size_t final_len;
+} WaveCell;
+
+#define FINAL_DURATION 10
 
 // A scene whose frames the run's config fully determines shares them with
 // every later scene: the first builder records itself, the rest append the
@@ -119,6 +142,142 @@ void waves_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
+static int waves_final_frames(Scene *scene, const WavesConfig *cfg, Color wave, Color final, const char *symbol) {
+    Color stops[2] = {wave, final};
+    Gradient gradient;
+    if (gradient_new(stops, 2, cfg->final_gradient_steps.items, cfg->final_gradient_steps.len, false, false,
+                     &gradient) != 0) {
+        return -1;
+    }
+    int rc = 0;
+    for (size_t s = 0; s < gradient.len && rc == 0; s++) {
+        VisualParams vp;
+        memset(&vp, 0, sizeof(vp));
+        vp.has_colors = true;
+        vp.colors.has_fg = true;
+        vp.colors.fg = gradient.spectrum[s];
+        rc = scene_add_frame(scene, symbol, FINAL_DURATION, &vp);
+    }
+    gradient_free(&gradient);
+    return rc;
+}
+
+// Groups of characters that only differ in when they start.
+static int waves_build_shared(Effect *self, EngineCtx *ctx, const CoordColorMap *mapping,
+                              const Gradient *wave_gradient) {
+    Waves *st = self->state;
+    WavesConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
+    Easing no_ease;
+    memset(&no_ease, 0, sizeof(no_ease));
+    CharIdGrouping groups = terminal_get_characters_grouped(t, character_filter_default(), cfg->wave_direction);
+    st->shared = true;
+    size_t n = 0;
+    for (size_t g = 0; g < groups.len; g++) n += groups.buckets[g].len;
+    st->cells = malloc((n + 1) * sizeof(WaveCell));
+    st->group_ends = malloc((groups.len + 1) * sizeof(size_t));
+    int rc = st->cells && st->group_ends ? 0 : -1;
+    st->groups_len = groups.len;
+    st->leader = CHAR_ID_NONE;
+    Color last_wave = wave_gradient->spectrum[wave_gradient->len - 1];
+    size_t used = 0;
+    for (size_t g = 0; g < groups.len && rc == 0; g++) {
+        for (size_t k = 0; k < groups.buckets[g].len && rc == 0; k++) {
+            CharId id = groups.buckets[g].items[k];
+            EffectCharacter *ch = &t->arena.items[id];
+            if (st->leader == CHAR_ID_NONE) {
+                st->leader = id;
+                const char *wave = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, true,
+                                                       cfg->wave_easing, "", ch->uses_input_preexisting_colors);
+                Scene *scene = wave ? (Scene *)om_get(&ch->animation.scenes, wave) : NULL;
+                if (!scene) rc = -1;
+                for (int64_t w = 0; w < cfg->wave_count && rc == 0; w++) {
+                    rc = scene_apply_gradient_to_symbols(scene, (const char *const *)cfg->wave_symbols.items,
+                                                         cfg->wave_symbols.len, cfg->wave_length, wave_gradient, NULL);
+                }
+                if (rc != 0) break;
+                engine_activate_scene(ctx, self, id, wave);
+                ac_insert(&ctx->active_characters, id);
+                st->leader_wave = scene;
+            }
+            Color final;
+            memset(&final, 0, sizeof(final));
+            const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+            if (mapped) final = *mapped;
+            const FrameRun *run = framemo_get_run(st->runs, ch->input_symbol, final);
+            if (!run) {
+                const char *name = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease,
+                                                       "final", ch->uses_input_preexisting_colors);
+                Scene *scene = name ? (Scene *)om_get(&ch->animation.scenes, name) : NULL;
+                if (!scene || waves_final_frames(scene, cfg, last_wave, final, ch->input_symbol) != 0 ||
+                    framemo_put(st->runs, ch->input_symbol, final, scene) != 0) {
+                    rc = -1;
+                    break;
+                }
+                run = framemo_get_run(st->runs, ch->input_symbol, final);
+            }
+            if (run->len > st->final_len) st->final_len = run->len;
+            size_t row;
+            size_t column;
+            if (terminal_cell_at(t, ch->input_coord, &row, &column)) {
+                st->cells[used++] = (WaveCell){(uint32_t)row, (uint32_t)column, run->frames, run->len};
+            }
+        }
+        st->group_ends[g] = used;
+    }
+    charidgrouping_free(&groups);
+    if (rc == 0) terminal_take_grid(t);
+    return rc;
+}
+
+// Frame `frames` shows group g at age frames - g + 1.
+static const char *waves_next_shared(Effect *self, EngineCtx *ctx) {
+    Waves *st = self->state;
+    Terminal *t = &ctx->terminal;
+    size_t life = st->wave_ticks ? st->wave_ticks + st->final_len * FINAL_DURATION : SIZE_MAX;
+    if (!st->groups_len || (st->wave_ticks && st->frames + 1 >= st->groups_len + life)) {
+        return NULL;
+    }
+    size_t oldest = ++st->frames;
+    if (!st->wave_ticks) {
+        engine_update(ctx, self);
+        if (oldest > st->looks_cap) {
+            size_t cap = st->looks_cap ? st->looks_cap * 2 : 512;
+            VisualHandle *grown = realloc(st->looks, cap * sizeof(VisualHandle));
+            if (!grown) return NULL;
+            st->looks = grown;
+            st->looks_cap = cap;
+        }
+        const Animation *leader = &t->arena.items[st->leader].animation;
+        st->looks[oldest - 1] = leader->current_visual;
+        if (leader->active_scene_ref != st->leader_wave) {
+            st->wave_ticks = oldest;
+            ac_remove(&ctx->active_characters, st->leader);
+        }
+    }
+    size_t first = oldest > life ? oldest - life : 0;
+    for (size_t g = first; g < st->groups_len && g < oldest; g++) {
+        size_t age = oldest - g;
+        const WaveCell *cell = st->cells + (g ? st->group_ends[g - 1] : 0);
+        const WaveCell *end = st->cells + st->group_ends[g];
+        if (!st->wave_ticks || age < st->wave_ticks) {
+            VisualHandle look = st->looks[age - 1];
+            if (age > 1 && look == st->looks[age - 2]) continue;
+            for (; cell < end; cell++) terminal_paint(t, cell->row, cell->column, look);
+        } else {
+            // The first look shows from the tick the wave ends on and for its
+            // own ten ticks after that.
+            size_t since = age - st->wave_ticks;
+            if (since > 0 && (since == 1 || (since - 1) % FINAL_DURATION != 0)) continue;
+            size_t at = since ? (since - 1) / FINAL_DURATION : 0;
+            for (; cell < end; cell++) {
+                if (at < cell->final_len) terminal_paint(t, cell->row, cell->column, cell->final[at].visual);
+            }
+        }
+    }
+    return engine_frame(ctx);
+}
+
 static int waves_build(Effect *self, EngineCtx *ctx) {
     Waves *st = self->state;
     WavesConfig *cfg = &st->config;
@@ -154,7 +313,15 @@ static int waves_build(Effect *self, EngineCtx *ctx) {
     memset(&no_ease, 0, sizeof(no_ease));
 
     int rc = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
+    // A character's own input colours can override the looks it is given.
+    bool shared = !dynamic;
+    for (size_t i = 0; i < n && shared; i++) {
+        shared = scene_shareable(ctx, ctx->terminal.arena.items[characters[i]].uses_input_preexisting_colors);
+    }
+    if (shared) {
+        rc = waves_build_shared(self, ctx, &mapping, &wave_gradient);
+    }
+    for (size_t i = 0; i < n && rc == 0 && !shared; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
         bool has_input_fg = ch->animation.has_input_fg;
@@ -334,7 +501,7 @@ static int waves_build(Effect *self, EngineCtx *ctx) {
     }
     free(characters);
 
-    if (rc == 0) {
+    if (rc == 0 && !shared) {
         st->pending = terminal_get_characters_grouped(&ctx->terminal, character_filter_default(),
                                                       cfg->wave_direction);
         st->pending_head = 0;
@@ -348,6 +515,9 @@ static int waves_build(Effect *self, EngineCtx *ctx) {
 
 static const char *waves_next_frame(Effect *self, EngineCtx *ctx) {
     Waves *st = self->state;
+    if (st->shared) {
+        return waves_next_shared(self, ctx);
+    }
     if (st->pending_head < st->pending.len || !ac_is_empty(&ctx->active_characters)) {
         if (st->pending_head < st->pending.len) {
             CharIdBucket column = st->pending.buckets[st->pending_head++];
@@ -369,6 +539,9 @@ static void waves_destroy(Effect *self) {
     }
     charidgrouping_free(&st->pending);
     framemo_free(st->runs);
+    free(st->cells);
+    free(st->group_ends);
+    free(st->looks);
     free(st);
     free(self);
 }

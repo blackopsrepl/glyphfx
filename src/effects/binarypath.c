@@ -13,11 +13,14 @@
 #include "engine/character.h"
 #include "engine/ctx.h"
 #include "engine/motion.h"
+#include "engine/paint_path.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/geometry.h"
 #include "utils/graphics.h"
 #include "utils/ordmap.h"
+#include "utils/pycompat.h"
+#include "utils/remaining.h"
 
 typedef enum {
     BINARY_TRAVEL,
@@ -43,11 +46,87 @@ typedef struct {
     bool is_active;
 } BinaryRep;
 
+// A code point has at most 21 bits.
+#define BITS_MAX 21
+#define TRAIL_CELLS 64
+
+// A character's bits and the way they take: straight legs, along a column or a
+// row, towards the character. A leg is its length, doubled, plus 1 for a row leg.
+typedef struct {
+    uint32_t first_leg, end_leg;
+    uint32_t first_look;  // its bits' looks, leading bit first
+    uint32_t bits;
+    int32_t column, row;          // where the way starts
+    int32_t to_column, to_row;    // where it ends: the character's place
+    double length;
+    uint32_t cell;
+    uint32_t traveller;           // its BitTrail while the bits travel
+    const Frame *collapse;
+} BitRoute;
+
+// Bits on their way. They follow each other one tick apart, so the first one
+// walks and the others are where it was.
+typedef struct {
+    double step, max_steps;
+    double passed;         // length of the legs behind the head
+    double leg;            // length of the one it is on
+    double from, to;       // that leg, on the axis it moves along
+    int32_t across;        // and its place on the other axis
+    bool by_row;
+    uint32_t next_leg;
+    uint64_t start;        // the frame the head appeared on
+    uint64_t arrived;      // the one it reached the character on, 0 before
+    uint32_t at;           // trail[at] is the head's cell, the older ones follow
+    uint32_t trail[TRAIL_CELLS];
+} BitTrail;
+
+typedef struct {
+    uint32_t cell;
+    const Frame *brighten;
+} WipeCell;
+
+typedef struct {
+    const BitRoute *route;
+    uint64_t start;
+} Collapse;
+
+// The whole effect without characters in the engine: see bits_next_frame.
+typedef struct {
+    PaintView view;
+    BitRoute *routes;      // in painter order
+    size_t routes_len;
+    uint32_t *legs;
+    size_t legs_len, legs_cap;
+    VisualHandle *looks;
+    size_t looks_len, looks_cap;
+    uint64_t *travelling;  // a bit per route
+    BitTrail *trails;
+    uint32_t *free_trails;
+    size_t free_len;
+    size_t trails_len;
+    Collapse *collapsing;  // oldest first
+    size_t collapsing_head, collapsing_len;
+    const int32_t *collapse_shape;  // the frame each tick shows
+    uint64_t collapse_ticks;
+    size_t brighten_len;
+    WipeCell *wipe;
+    size_t *wipe_ends;
+    size_t wipe_groups, wipe_head;
+    uint64_t wipe_start;
+    VisualHandle *base;    // the characters
+    VisualHandle *frame;   // and the bits over them
+    FrameMemo *collapses, *brightens;
+    uint64_t now;          // the current frame, from 1
+    uint64_t busy_until;   // the last frame on which something still plays
+} Bits;
+
 typedef struct {
     BinaryPathConfig config;
+    Bits *painted;  // NULL when every character runs in the engine
     BinaryRep *pending;
     size_t pending_len;
     size_t pending_cap;
+    Remaining pending_left;  // the pending entries not yet drawn
     ColorPair *final_colors;
     bool *final_present;
     size_t map_len;
@@ -126,14 +205,6 @@ static void binrep_push(BinaryRep **arr, size_t *len, size_t *cap, BinaryRep rep
         *cap = next;
     }
     (*arr)[(*len)++] = rep;
-}
-
-static BinaryRep binrep_remove(BinaryRep *arr, size_t *len, size_t index) {
-    BinaryRep value = arr[index];
-    memmove(arr + index, arr + index + 1, (*len - index - 1) * sizeof(*arr));
-    (*len)--;
-    memset(&arr[*len], 0, sizeof(BinaryRep));
-    return value;
 }
 
 // format!(ord(symbol), "08b"): minimum width 8, no upper truncation.
@@ -255,27 +326,373 @@ static int bp_clone_path_geometry(Path *dst, const Path *tmpl) {
         dst->segments_cap = tmpl->waypoints_len;
     }
     dst->total_distance = tmpl->total_distance;
-    dst->geometry_revision = tmpl->geometry_revision;
     dst->max_steps = tmpl->max_steps;
     return 0;
+}
+
+static int grow_u32(uint32_t **items, size_t *cap, size_t need) {
+    if (need <= *cap) return 0;
+    size_t next = *cap ? *cap * 2 : 1024;
+    while (next < need) next *= 2;
+    uint32_t *grown = realloc(*items, next * sizeof(uint32_t));
+    if (!grown) return -1;
+    *items = grown;
+    *cap = next;
+    return 0;
+}
+
+static void bits_free(Bits *b) {
+    if (!b) return;
+    free(b->routes);
+    free(b->legs);
+    free(b->looks);
+    free(b->travelling);
+    free(b->trails);
+    free(b->free_trails);
+    free(b->collapsing);
+    free(b->wipe);
+    free(b->wipe_ends);
+    free(b->base);
+    free(b->frame);
+    framemo_free(b->collapses);
+    framemo_free(b->brightens);
+    free(b);
+}
+
+// A scene that fades a character between two colours, for every character with
+// its symbol and final colour.
+static int bits_fade(FrameMemo *memo, EffectCharacter *ch, Color key, Color from, Color to, int64_t steps,
+                     int64_t duration, const Easing *ease, Scene **out) {
+    *out = framemo_get(memo, ch->input_symbol, key);
+    if (*out) return 0;
+    Easing no_ease;
+    memset(&no_ease, 0, sizeof(no_ease));
+    const char *name = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, ease != NULL,
+                                           ease ? *ease : no_ease, "", false);
+    Scene *scene = name ? (Scene *)om_get(&ch->animation.scenes, name) : NULL;
+    Color stops[2] = {from, to};
+    Gradient gradient;
+    if (!scene || gradient_with_steps(stops, 2, steps, false, &gradient) != 0) return -1;
+    const char *symbols[1] = {ch->input_symbol};
+    int rc = scene_apply_gradient_to_symbols(scene, symbols, 1, duration, &gradient, NULL);
+    gradient_free(&gradient);
+    *out = scene;
+    return rc == 0 ? framemo_put(memo, ch->input_symbol, key, scene) : rc;
+}
+
+// The random way from outside the canvas to the character.
+static int bits_route(Bits *b, EngineCtx *ctx, BitRoute *route, Coord target) {
+    Rng *rng = &ctx->rng;
+    const int64_t fifth = (int64_t)((double)ctx->terminal.canvas.right * 0.2);
+    const int64_t row_cap = 10 > fifth ? 10 : fifth;
+    Coord at = canvas_random_coord(&ctx->terminal.canvas, rng, true, false);
+    BinaryOrientation last = (BinaryOrientation)rng_choice_index(rng, 2);
+    route->column = (int32_t)at.column;
+    route->row = (int32_t)at.row;
+    route->to_column = (int32_t)target.column;
+    route->to_row = (int32_t)target.row;
+    int64_t columns = llabs(target.column - at.column);
+    int64_t rows = llabs(target.row - at.row);
+    // Lengths are whole numbers, a row counting double, so no sum is rounded.
+    route->length = (double)(columns + 2 * rows);
+    route->first_leg = (uint32_t)b->legs_len;
+    if (grow_u32(&b->legs, &b->legs_cap, b->legs_len + (size_t)(columns + rows)) != 0) return -1;
+    while (columns || rows) {
+        if (last == ORIENTATION_COL && rows) {
+            int64_t delta = rng_randint(rng, 1, rows < row_cap ? rows : row_cap);
+            rows -= delta;
+            b->legs[b->legs_len++] = (uint32_t)delta << 1 | 1u;
+            last = ORIENTATION_ROW;
+        } else if (last == ORIENTATION_ROW && columns) {
+            int64_t delta = rng_randint(rng, 1, columns < 4 ? columns : 4);
+            columns -= delta;
+            b->legs[b->legs_len++] = (uint32_t)delta << 1;
+            last = ORIENTATION_COL;
+        } else {
+            // Only one axis is left: straight on.
+            b->legs[b->legs_len++] = rows ? (uint32_t)rows << 1 | 1u : (uint32_t)columns << 1;
+            rows = columns = 0;
+        }
+    }
+    route->end_leg = (uint32_t)b->legs_len;
+    return 0;
+}
+
+static int bits_build_wipe(Bits *b, EngineCtx *ctx, size_t n, const Frame *const *brighten) {
+    Terminal *t = &ctx->terminal;
+    CharIdGrouping groups =
+        terminal_get_characters_grouped(t, character_filter_default(), CG_DIAGONAL_TOP_RIGHT_TO_BOTTOM_LEFT);
+    b->wipe = malloc((n + 1) * sizeof(WipeCell));
+    b->wipe_ends = malloc((groups.len + 1) * sizeof(size_t));
+    b->wipe_groups = groups.len;
+    int rc = b->wipe && b->wipe_ends ? 0 : -1;
+    size_t used = 0;
+    for (size_t g = 0; g < groups.len && rc == 0; g++) {
+        for (size_t k = 0; k < groups.buckets[g].len; k++) {
+            CharId id = groups.buckets[g].items[k];
+            Coord at = t->arena.items[id].input_coord;
+            b->wipe[used++] =
+                (WipeCell){paint_cell(&b->view, (int32_t)at.column, (int32_t)at.row), brighten[id]};
+        }
+        b->wipe_ends[g] = used;
+    }
+    charidgrouping_free(&groups);
+    return rc;
+}
+
+static int bits_build(BinaryPath *st, EngineCtx *ctx, const CoordColorMap *mapping, const CharId *characters,
+                      size_t n) {
+    const BinaryPathConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
+    Bits *b = st->painted = calloc(1, sizeof(Bits));
+    if (!b) return -1;
+    terminal_take_grid(t);
+    b->view = paint_view(t);
+    b->routes = calloc(n + 1, sizeof(BitRoute));
+    b->routes_len = n;
+    b->collapsing = malloc((n + 1) * sizeof(Collapse));
+    b->travelling = calloc(n / 64 + 1, sizeof(uint64_t));
+    b->base = calloc((size_t)b->view.off + 1, sizeof(VisualHandle));
+    b->frame = calloc((size_t)b->view.off + 1, sizeof(VisualHandle));
+    b->collapses = framemo_new();
+    b->brightens = framemo_new();
+    const Frame **brighten = calloc(t->arena.len + 1, sizeof(*brighten));
+    const size_t n_colors = cfg->binary_colors.len;
+    VisualHandle *bit_looks = malloc((2 * n_colors + 1) * sizeof(VisualHandle));
+    int rc = b->routes && b->collapsing && b->travelling && b->base && b->frame && b->collapses && b->brightens &&
+                     brighten && bit_looks
+                 ? 0
+                 : -1;
+    for (size_t i = 0; i < 2 * n_colors && rc == 0; i++) {
+        ColorPair colors;
+        memset(&colors, 0, sizeof(colors));
+        colors.has_fg = true;
+        colors.fg = cfg->binary_colors.items[i / 2];
+        bit_looks[i] = visual_make_appearance(i % 2 ? "1" : "0", &colors, false, t->config.no_color,
+                                              t->config.xterm_colors);
+    }
+    Color white;
+    color_from_hex("ffffff", &white);
+    const Easing in_quad = easing_named(EASE_IN_QUAD);
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        EffectCharacter *ch = &t->arena.items[characters[i]];
+        BitRoute *route = &b->routes[i];
+        char binary[64];
+        codepoint_binary(first_codepoint(ch->input_symbol), binary);
+        rc = bits_route(b, ctx, route, ch->input_coord);
+        route->bits = (uint32_t)strlen(binary);
+        route->first_look = (uint32_t)b->looks_len;
+        route->cell = paint_cell(&b->view, route->to_column, route->to_row);
+        if (rc != 0 || grow_u32(&b->looks, &b->looks_cap, b->looks_len + route->bits) != 0) {
+            rc = -1;
+            break;
+        }
+        for (uint32_t k = 0; k < route->bits; k++) {
+            b->looks[b->looks_len++] = bit_looks[2 * rng_choice_index(&ctx->rng, n_colors) + (binary[k] == '1')];
+        }
+        Color final;
+        memset(&final, 0, sizeof(final));
+        const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+        if (mapped) final = *mapped;
+        Scene *collapse = framemo_get(b->collapses, ch->input_symbol, final);
+        Scene *bright = framemo_get(b->brightens, ch->input_symbol, final);
+        if (!collapse || !bright) {
+            Color dim = color_adjust_brightness(&final, 0.5);
+            if (bits_fade(b->collapses, ch, final, white, dim, 7, 3, &in_quad, &collapse) != 0 ||
+                bits_fade(b->brightens, ch, final, dim, final, 10, 2, NULL, &bright) != 0) {
+                rc = -1;
+                break;
+            }
+            // The same for all of them: two stops always give steps + 1 colours.
+            b->collapse_shape = scene_easing_shape_seq(collapse);
+            b->collapse_ticks = (uint64_t)collapse->cold->easing_total_steps;
+            b->brighten_len = bright->all_frames_len;
+            if (!b->collapse_shape) {
+                rc = -1;
+                break;
+            }
+        }
+        route->collapse = collapse->all_frames;
+        brighten[characters[i]] = bright->all_frames;
+    }
+    if (rc == 0) rc = bits_build_wipe(b, ctx, n, brighten);
+    free(brighten);
+    free(bit_looks);
+
+    double groups = cfg->active_binary_groups * (double)n;
+    b->trails_len = groups >= (double)n ? n : groups < 1.0 ? 1 : (size_t)groups;
+    b->trails = malloc((b->trails_len + 1) * sizeof(BitTrail));
+    b->free_trails = malloc((b->trails_len + 1) * sizeof(uint32_t));
+    if (!b->trails || !b->free_trails) return -1;
+    for (size_t i = 0; i < b->trails_len; i++) b->free_trails[b->free_len++] = (uint32_t)i;
+    remaining_init(&st->pending_left, n);
+    return rc;
+}
+
+static void bits_start(Bits *b, const BinaryPathConfig *cfg, size_t index) {
+    BitRoute *route = &b->routes[index];
+    route->traveller = b->free_trails[--b->free_len];
+    b->travelling[index / 64] |= UINT64_C(1) << (index % 64);
+    BitTrail *trail = &b->trails[route->traveller];
+    trail->step = 0.0;
+    trail->max_steps = (double)py_round_half_even(route->length / cfg->movement_speed);
+    if (trail->max_steps < 1.0) trail->max_steps = 1.0;  // it jumps there on the first tick
+    trail->passed = trail->leg = 0.0;
+    trail->from = trail->to = 0.0;
+    trail->across = 0;
+    trail->by_row = false;
+    trail->next_leg = route->first_leg;
+    trail->start = b->now;
+    trail->arrived = 0;
+    trail->at = TRAIL_CELLS - BITS_MAX;
+    for (size_t i = trail->at; i < TRAIL_CELLS; i++) trail->trail[i] = b->view.off;
+    // The last bit walks on to its last step even when it is no longer shown.
+    uint64_t last = b->now + route->bits - 2 + (uint64_t)trail->max_steps;
+    if (last > b->busy_until) b->busy_until = last;
+}
+
+// Takes the head one tick further and returns its cell.
+static inline uint32_t bits_step(const Bits *b, const BitRoute *route, BitTrail *trail, uint64_t now) {
+    trail->step += 1.0;
+    double travel = trail->step / trail->max_steps * route->length - trail->passed;
+    while (travel > trail->leg) {
+        if (trail->next_leg == route->end_leg) break;
+        travel -= trail->leg;
+        trail->passed += trail->leg;
+        uint32_t leg = b->legs[trail->next_leg++];
+        // What the last leg reached is where the next one starts, on the other
+        // axis unless it goes straight on.
+        int32_t column, row;
+        if (trail->leg == 0.0) {
+            column = route->column;
+            row = route->row;
+        } else {
+            column = trail->by_row ? trail->across : (int32_t)trail->to;
+            row = trail->by_row ? (int32_t)trail->to : trail->across;
+        }
+        int32_t length = (int32_t)(leg >> 1);
+        trail->by_row = leg & 1u;
+        int32_t from = trail->by_row ? row : column;
+        int32_t end = trail->by_row ? route->to_row : route->to_column;
+        trail->across = trail->by_row ? column : row;
+        trail->from = (double)from;
+        trail->to = (double)(end > from ? from + length : from - length);
+        trail->leg = trail->by_row ? 2.0 * (double)length : (double)length;
+    }
+    double t = travel / trail->leg;
+    int32_t along = paint_between(trail->from, trail->to, t < 1.0 ? t : 1.0);
+    int32_t column = trail->by_row ? trail->across : along;
+    int32_t row = trail->by_row ? along : trail->across;
+    if (column == route->to_column && row == route->to_row) trail->arrived = now;
+    return paint_cell(&b->view, column, row);
+}
+
+static void bits_travel(Bits *b) {
+    memcpy(b->frame, b->base, (size_t)b->view.off * sizeof(VisualHandle));
+    for (size_t w = 0; w <= b->routes_len / 64; w++) {
+        for (uint64_t m = b->travelling[w]; m; m &= m - 1) {
+            const BitRoute *route = &b->routes[w * 64 + (size_t)__builtin_ctzll(m)];
+            BitTrail *trail = &b->trails[route->traveller];
+            uint32_t cell = trail->arrived ? route->cell : bits_step(b, route, trail, b->now);
+            if (trail->at == 0) {
+                memcpy(trail->trail + TRAIL_CELLS - BITS_MAX, trail->trail, BITS_MAX * sizeof(uint32_t));
+                trail->at = TRAIL_CELLS - BITS_MAX;
+            }
+            uint32_t *cells = &trail->trail[--trail->at];
+            cells[0] = cell;
+            // Later bits are drawn over earlier ones.
+            const VisualHandle *looks = b->looks + route->first_look;
+            for (uint32_t k = 0; k < route->bits; k++) b->frame[cells[k]] = looks[k];
+        }
+    }
+}
+
+static bool bits_travelling(const Bits *b) {
+    return b->free_len < b->trails_len;
+}
+
+// A route whose bits have all arrived becomes its character, which collapses.
+static void bits_collapse_arrived(Bits *b) {
+    for (size_t w = 0; w <= b->routes_len / 64; w++) {
+        for (uint64_t m = b->travelling[w]; m; m &= m - 1) {
+            const BitRoute *route = &b->routes[w * 64 + (size_t)__builtin_ctzll(m)];
+            const BitTrail *trail = &b->trails[route->traveller];
+            if (!trail->arrived || b->now < trail->arrived + route->bits) continue;
+            b->travelling[w] &= ~(m & (~m + 1));
+            b->free_trails[b->free_len++] = route->traveller;
+            b->collapsing[b->collapsing_len++] = (Collapse){route, b->now};
+            uint64_t last = b->now + b->collapse_ticks - 1;
+            if (last > b->busy_until) b->busy_until = last;
+        }
+    }
+    for (size_t i = b->collapsing_head; i < b->collapsing_len; i++) {
+        const Collapse *c = &b->collapsing[i];
+        uint64_t age = b->now - c->start;
+        if (age >= b->collapse_ticks) {
+            b->collapsing_head = i + 1;
+            continue;
+        }
+        int32_t at = b->collapse_shape[age];
+        b->base[c->route->cell] = c->route->collapse[at < 0 ? 0 : at].visual;
+    }
+}
+
+static void bits_wipe(BinaryPath *st) {
+    Bits *b = st->painted;
+    const uint64_t ticks = (uint64_t)b->brighten_len * 2;
+    if (!b->wipe_start) b->wipe_start = b->now;
+    for (int k = 0; k < 2; k++) {
+        if (b->wipe_head < b->wipe_groups) {
+            b->wipe_head++;
+            b->busy_until = b->now + ticks - 1;
+        } else {
+            st->complete = true;
+        }
+    }
+    // Two groups start on every frame, and each look lasts two.
+    for (size_t g = b->wipe_head; g-- > 0;) {
+        uint64_t age = b->now - b->wipe_start - g / 2;
+        if (age >= ticks) break;
+        if (age % 2) continue;
+        for (size_t i = g ? b->wipe_ends[g - 1] : 0; i < b->wipe_ends[g]; i++) {
+            b->base[b->wipe[i].cell] = b->wipe[i].brighten[age / 2].visual;
+        }
+    }
+}
+
+// The same frames as the engine's characters give. A route's bits appear one
+// per frame from the one it is drawn on, and the character takes their place on
+// the frame after the last has arrived.
+static const char *bits_next_frame(BinaryPath *st, EngineCtx *ctx) {
+    Bits *b = st->painted;
+    uint64_t now = ++b->now;
+    if (st->complete && b->busy_until < now) {
+        if (st->last_frame_provided) return NULL;
+        st->last_frame_provided = true;
+        return engine_frame(ctx);
+    }
+    if (st->phase == BINARY_TRAVEL) {
+        while (b->free_len > 0 && st->pending_left.len > 0) {
+            int64_t index = rng_randrange(&ctx->rng, 0, (int64_t)st->pending_left.len);
+            bits_start(b, &st->config, remaining_take(&st->pending_left, (size_t)index));
+        }
+        bits_collapse_arrived(b);
+        if (!bits_travelling(b) && !st->pending_left.len && b->busy_until < now) st->phase = BINARY_WIPE;
+    }
+    if (st->phase == BINARY_WIPE) {
+        bits_wipe(st);
+        paint_grid(&ctx->terminal, b->base);
+    } else {
+        bits_travel(b);
+        paint_grid(&ctx->terminal, b->frame);
+    }
+    return engine_frame(ctx);
 }
 
 static int binarypath_build(Effect *self, EngineCtx *ctx) {
     BinaryPath *st = self->state;
     BinaryPathConfig *cfg = &st->config;
     int rc = 0;
-
-    CharIdGrouping wipe = terminal_get_characters_grouped(&ctx->terminal, character_filter_default(),
-                                                          CG_DIAGONAL_TOP_RIGHT_TO_BOTTOM_LEFT);
-    st->final_wipe_len = wipe.len;
-    st->final_wipe_cap = wipe.len;
-    st->final_wipe = calloc(wipe.len ? wipe.len : 1, sizeof(BpIdVec));
-    for (size_t i = 0; i < wipe.len; i++) {
-        st->final_wipe[i].items = wipe.buckets[i].items;
-        st->final_wipe[i].len = wipe.buckets[i].len;
-        st->final_wipe[i].cap = wipe.buckets[i].len;
-    }
-    free(wipe.buckets);
 
     Gradient final_gradient;
     memset(&final_gradient, 0, sizeof(final_gradient));
@@ -299,6 +716,27 @@ static int binarypath_build(Effect *self, EngineCtx *ctx) {
     size_t characters_len = 0;
     CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, filter,
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &characters_len);
+
+    // A character's own input colours can override or replace the looks.
+    if (ctx->terminal.config.existing_color_handling == EXISTING_COLOR_IGNORE && paint_view_fits(&ctx->terminal)) {
+        rc = bits_build(st, ctx, &final_gradient_mapping, characters, characters_len);
+        free(characters);
+        coordcolormap_free(&final_gradient_mapping);
+        gradient_free(&final_gradient);
+        return rc;
+    }
+
+    CharIdGrouping wipe = terminal_get_characters_grouped(&ctx->terminal, character_filter_default(),
+                                                          CG_DIAGONAL_TOP_RIGHT_TO_BOTTOM_LEFT);
+    st->final_wipe_len = wipe.len;
+    st->final_wipe_cap = wipe.len;
+    st->final_wipe = calloc(wipe.len ? wipe.len : 1, sizeof(BpIdVec));
+    for (size_t i = 0; i < wipe.len; i++) {
+        st->final_wipe[i].items = wipe.buckets[i].items;
+        st->final_wipe[i].len = wipe.buckets[i].len;
+        st->final_wipe[i].cap = wipe.buckets[i].len;
+    }
+    free(wipe.buckets);
 
     st->map_len = ctx->terminal.arena.len;
     st->final_colors = calloc(st->map_len ? st->map_len : 1, sizeof(ColorPair));
@@ -620,6 +1058,7 @@ static int binarypath_build(Effect *self, EngineCtx *ctx) {
     if (st->max_active_binary_groups < 1) {
         st->max_active_binary_groups = 1;
     }
+    remaining_init(&st->pending_left, st->pending_len);
 
     free(characters);
     coordcolormap_free(&final_gradient_mapping);
@@ -630,11 +1069,14 @@ static int binarypath_build(Effect *self, EngineCtx *ctx) {
 
 static const char *binarypath_next_frame(Effect *self, EngineCtx *ctx) {
     BinaryPath *st = self->state;
+    if (st->painted) return bits_next_frame(st, ctx);
     if (!st->complete || !ac_is_empty(&ctx->active_characters)) {
         if (st->phase == BINARY_TRAVEL) {
-            while ((int64_t)st->active_len < st->max_active_binary_groups && st->pending_len > 0) {
-                int64_t index = rng_randrange(&ctx->rng, 0, (int64_t)st->pending_len);
-                BinaryRep next_rep = binrep_remove(st->pending, &st->pending_len, (size_t)index);
+            while ((int64_t)st->active_len < st->max_active_binary_groups && st->pending_left.len > 0) {
+                int64_t index = rng_randrange(&ctx->rng, 0, (int64_t)st->pending_left.len);
+                BinaryRep *drawn = &st->pending[remaining_take(&st->pending_left, (size_t)index)];
+                BinaryRep next_rep = *drawn;
+                memset(drawn, 0, sizeof(*drawn));  // its characters moved out with it
                 next_rep.is_active = true;
                 binrep_push(&st->active, &st->active_len, &st->active_cap, next_rep);
             }
@@ -674,7 +1116,6 @@ static const char *binarypath_next_frame(Effect *self, EngineCtx *ctx) {
                     for (size_t k = end; k > 1; --k) {
                         Motion *bit = &ctx->terminal.arena.items[bits[k - 1]].motion;
                         Coord next = ctx->terminal.arena.items[bits[k - 2]].motion.current_coord;
-                        bit->previous_coord = bit->current_coord;
                         if (!coord_eq(next, bit->current_coord)) motion_set_coordinate(bit, next);
                     }
                 }
@@ -694,7 +1135,7 @@ static const char *binarypath_next_frame(Effect *self, EngineCtx *ctx) {
                 st->active_cap = active_cap;
             }
 
-            if (!st->active_len && !st->pending_len && ac_is_empty(&ctx->active_characters)) {
+            if (!st->active_len && !st->pending_left.len && ac_is_empty(&ctx->active_characters)) {
                 st->phase = BINARY_WIPE;
             }
         }
@@ -737,6 +1178,7 @@ static void binarypath_destroy(Effect *self) {
         binrep_free(&st->pending[i]);
     }
     free(st->pending);
+    remaining_free(&st->pending_left);
     for (size_t i = 0; i < st->active_len; i++) {
         binrep_free(&st->active[i]);
     }
@@ -747,6 +1189,7 @@ static void binarypath_destroy(Effect *self) {
     free(st->final_wipe);
     free(st->final_colors);
     free(st->final_present);
+    bits_free(st->painted);
     free(st);
     free(self);
 }

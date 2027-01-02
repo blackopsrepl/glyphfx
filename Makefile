@@ -31,7 +31,7 @@ CPPFLAGS += -Isrc -Ibuild -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
 # CFLAGS cannot drop it.
 FPFLAGS := -ffp-contract=off
 LDFLAGS ?=
-LDLIBS  += -lm
+LDLIBS  += -lm -pthread
 
 BUILD       := build
 SRCS        := $(shell find src -name '*.c')

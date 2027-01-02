@@ -108,9 +108,11 @@ bool take_terminal_resize(void) {
         have_last = false;
     }
 #endif
-    sig_atomic_t pending = g_resized;
+    // Cleared only once seen: a signal after the clear is a new resize, and one
+    // before it is covered by the size the caller is about to read.
+    if (!g_resized) return false;
     g_resized = 0;
-    return pending != 0;
+    return true;
 }
 
 void die_from_sigterm(void) {

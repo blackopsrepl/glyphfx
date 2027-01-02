@@ -7,13 +7,17 @@
 #include "effects/registry.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/fliers.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 #include "utils/pycompat.h"
 
 typedef struct {
     SprayConfig config;
-    CharId *pending;
+    Fliers drops;
+    FrameMemo **scenes;  // by starting colour: the scenes from it, by symbol and final colour
+    size_t scenes_len;
+    uint32_t *pending;
     size_t pending_len;
     int64_t volume;
 } Spray;
@@ -112,6 +116,74 @@ static ColorPair spray_final_colors(EngineCtx *ctx, CoordColorMap *mapping, bool
     return fc;
 }
 
+static Coord spray_origin(const Canvas *canvas, SprayPosition position) {
+    switch (position) {
+        case SPRAY_CENTER:
+            return canvas->center;
+        case SPRAY_N:
+            return coord_new(py_floor_div(canvas->right, 2), canvas->top);
+        case SPRAY_NW:
+            return coord_new(canvas->left, canvas->top);
+        case SPRAY_W:
+            return coord_new(canvas->left, py_floor_div(canvas->top, 2));
+        case SPRAY_SW:
+            return coord_new(canvas->left, canvas->bottom);
+        case SPRAY_S:
+            return coord_new(py_floor_div(canvas->right, 2), canvas->bottom);
+        case SPRAY_SE:
+            return coord_new(canvas->right - 1, canvas->bottom);
+        case SPRAY_E:
+            return coord_new(canvas->right - 1, py_floor_div(canvas->top, 2));
+        case SPRAY_NE:
+        default:
+            return coord_new(canvas->right - 1, canvas->top);
+    }
+}
+
+// The character's scene, from a random colour of the final gradient to its own.
+// Frames depend only on the two colours and the symbol unless the input's
+// colours come into it.
+static int spray_scene(Spray *st, EngineCtx *ctx, const Gradient *final_gradient, CoordColorMap *mapping, CharId id,
+                       FrameRun *out) {
+    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    ExistingColorHandling handling = ctx->terminal.config.existing_color_handling;
+    bool dynamic = handling == EXISTING_COLOR_DYNAMIC;
+    bool shared = !dynamic && !(handling == EXISTING_COLOR_ALWAYS && ch->uses_input_preexisting_colors);
+    ColorPair final_colors = spray_final_colors(ctx, mapping, dynamic, id);
+    size_t start = dynamic ? 0 : rng_choice_index(&ctx->rng, final_gradient->len);
+    if (shared) {
+        const FrameRun *known = framemo_get_run(st->scenes[start], ch->input_symbol, final_colors.fg);
+        if (known) {
+            *out = *known;
+            return 0;
+        }
+    }
+    Easing no_ease;
+    memset(&no_ease, 0, sizeof(no_ease));
+    const char *name = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease, "",
+                                           ch->uses_input_preexisting_colors);
+    Scene *scene = name ? (Scene *)om_get(&ch->animation.scenes, name) : NULL;
+    if (!scene) return -1;
+    int rc = 0;
+    if (dynamic) {
+        VisualParams vp;
+        memset(&vp, 0, sizeof(vp));
+        vp.has_colors = true;
+        vp.colors = final_colors;
+        rc = scene_add_frame(scene, ch->input_symbol, 7 * 20, &vp);
+    } else {
+        Color stops[2] = {final_gradient->spectrum[start], final_colors.fg};
+        const char *symbols[1] = {ch->input_symbol};
+        Gradient gradient;
+        if (gradient_with_steps(stops, 2, 7, false, &gradient) != 0) return -1;
+        rc = scene_apply_gradient_to_symbols(scene, symbols, 1, 20, &gradient, NULL);
+        gradient_free(&gradient);
+    }
+    if (rc == 0 && shared) rc = framemo_put(st->scenes[start], ch->input_symbol, final_colors.fg, scene);
+    *out = scene_frame_run(scene);
+    return rc;
+}
+
 static int spray_build(Effect *self, EngineCtx *ctx) {
     Spray *st = self->state;
     SprayConfig *cfg = &st->config;
@@ -131,137 +203,37 @@ static int spray_build(Effect *self, EngineCtx *ctx) {
         return -1;
     }
 
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
-
     size_t n = 0;
     CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
-    st->pending = malloc((n ? n : 1) * sizeof(CharId));
-
-    const Canvas *canvas = &ctx->terminal.canvas;
-    Coord spray_origin;
-    switch (cfg->spray_position) {
-        case SPRAY_CENTER:
-            spray_origin = canvas->center;
-            break;
-        case SPRAY_N:
-            spray_origin = coord_new(py_floor_div(canvas->right, 2), canvas->top);
-            break;
-        case SPRAY_NW:
-            spray_origin = coord_new(canvas->left, canvas->top);
-            break;
-        case SPRAY_W:
-            spray_origin = coord_new(canvas->left, py_floor_div(canvas->top, 2));
-            break;
-        case SPRAY_SW:
-            spray_origin = coord_new(canvas->left, canvas->bottom);
-            break;
-        case SPRAY_S:
-            spray_origin = coord_new(py_floor_div(canvas->right, 2), canvas->bottom);
-            break;
-        case SPRAY_SE:
-            spray_origin = coord_new(canvas->right - 1, canvas->bottom);
-            break;
-        case SPRAY_E:
-            spray_origin = coord_new(canvas->right - 1, py_floor_div(canvas->top, 2));
-            break;
-        case SPRAY_NE:
-        default:
-            spray_origin = coord_new(canvas->right - 1, canvas->top);
-            break;
+    st->pending = malloc((n + 1) * sizeof(uint32_t));
+    st->scenes = calloc(final_gradient.len + 1, sizeof(FrameMemo *));
+    int rc = characters && st->pending && st->scenes ? 0 : -1;
+    for (size_t i = 0; i < final_gradient.len && rc == 0; i++) {
+        st->scenes[i] = framemo_new();
+        st->scenes_len = i + 1;
+        if (!st->scenes[i]) rc = -1;
     }
-
-    Easing no_ease;
-    memset(&no_ease, 0, sizeof(no_ease));
-
-    int rc = 0;
-    size_t pending_count = 0;
+    if (rc == 0) {
+        rc = fliers_init(&st->drops, &ctx->terminal, n, cfg->movement_easing, FLIER_SCENE_AT_LAUNCH, true);
+    }
+    Coord origin = spray_origin(&ctx->terminal.canvas, cfg->spray_position);
     for (size_t i = 0; i < n && rc == 0; i++) {
-        CharId id = characters[i];
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
-        Coord input_coord = ch->input_coord;
-        bool uses_pre = ch->uses_input_preexisting_colors;
-        const char *input_symbol = ch->input_symbol;
-
         double speed = rng_uniform(&ctx->rng, cfg->movement_speed_range.start, cfg->movement_speed_range.end);
-
-        motion_set_coordinate(&ctx->terminal.arena.items[id].motion, spray_origin);
-        const char *path_id = NULL;
-        if (motion_new_path(&ctx->terminal.arena.items[id].motion, speed, true, cfg->movement_easing, false, 0, 0,
-                            false, "", &path_id) != 0) {
-            rc = -1;
-            break;
-        }
-        Path *p = (Path *)om_get(&ctx->terminal.arena.items[id].motion.paths, path_id);
-        Waypoint wp;
-        memset(&wp, 0, sizeof(wp));
-        if (path_new_waypoint(p, input_coord, NULL, 0, "", &wp) != 0) {
-            waypoint_free(&wp);
-            rc = -1;
-            break;
-        }
-        waypoint_free(&wp);
-
-        CallerKey caller;
-        memset(&caller, 0, sizeof(caller));
-        caller.kind = CALLER_PATH;
-        caller.id = path_id;
-        EventAction set_layer;
-        memset(&set_layer, 0, sizeof(set_layer));
-        set_layer.kind = ACTION_SET_LAYER;
-        set_layer.layer = 1;
-        if (engine_register_event(ctx, id, EVENT_PATH_ACTIVATED, &caller, &set_layer) != 0) {
-            rc = -1;
-            break;
-        }
-        set_layer.layer = 0;
-        if (engine_register_event(ctx, id, EVENT_PATH_COMPLETE, &caller, &set_layer) != 0) {
-            rc = -1;
-            break;
-        }
-
-        ch = &ctx->terminal.arena.items[id];
-        const char *scene_id = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease,
-                                                   "", uses_pre);
-        Scene *scene = (Scene *)om_get(&ch->animation.scenes, scene_id);
-        ColorPair final_colors = spray_final_colors(ctx, &mapping, dynamic, id);
-        const char *symbols[1] = {input_symbol};
-
-        if (dynamic) {
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors = final_colors;
-            for (int frame = 0; frame < 7 && rc == 0; frame++) {
-                if (scene_add_frame(scene, input_symbol, 20, &vp) != 0) {
-                    rc = -1;
-                }
-            }
-        } else {
-            Color start_color = final_gradient.spectrum[rng_choice_index(&ctx->rng, final_gradient.len)];
-            Color stops[2] = {start_color, final_colors.fg};
-            Gradient spray_gradient;
-            if (gradient_with_steps(stops, 2, 7, false, &spray_gradient) != 0) {
-                rc = -1;
-            } else {
-                if (scene_apply_gradient_to_symbols(scene, symbols, 1, 20, &spray_gradient, NULL) != 0) {
-                    rc = -1;
-                }
-                gradient_free(&spray_gradient);
-            }
-        }
-
+        FrameRun scene;
+        rc = spray_scene(st, ctx, &final_gradient, &mapping, characters[i], &scene);
         if (rc == 0) {
-            engine_activate_scene(ctx, self, id, scene_id);
-            engine_activate_path(ctx, self, id, path_id);
-            st->pending[pending_count++] = id;
+            rc = fliers_add(&st->drops, characters[i], origin, speed,
+                            ctx->terminal.arena.items[characters[i]].animation.current_visual, scene);
         }
+        st->pending[i] = (uint32_t)i;
     }
-
-    st->pending_len = pending_count;
-    rng_shuffle(&ctx->rng, st->pending, pending_count, sizeof(CharId));
-    int64_t volume = (int64_t)((double)pending_count * cfg->spray_volume);
-    st->volume = volume < 1 ? 1 : volume;
+    if (rc == 0) {
+        st->pending_len = n;
+        rng_shuffle(&ctx->rng, st->pending, n, sizeof(uint32_t));
+        int64_t volume = (int64_t)((double)n * cfg->spray_volume);
+        st->volume = volume < 1 ? 1 : volume;
+    }
 
     free(characters);
     coordcolormap_free(&mapping);
@@ -271,22 +243,17 @@ static int spray_build(Effect *self, EngineCtx *ctx) {
 
 static const char *spray_next_frame(Effect *self, EngineCtx *ctx) {
     Spray *st = self->state;
-    if (st->pending_len > 0 || !ac_is_empty(&ctx->active_characters)) {
-        if (st->pending_len > 0) {
-            int64_t count = rng_randint(&ctx->rng, 1, st->volume);
-            for (int64_t i = 0; i < count; i++) {
-                if (st->pending_len == 0) {
-                    break;
-                }
-                CharId id = st->pending[--st->pending_len];
-                terminal_set_character_visibility(&ctx->terminal, id, true);
-                ac_insert(&ctx->active_characters, id);
-            }
-        }
-        engine_update(ctx, self);
-        return engine_frame(ctx);
+    if (st->pending_len == 0 && !fliers_busy(&st->drops)) {
+        return NULL;
     }
-    return NULL;
+    if (st->pending_len > 0) {
+        int64_t count = rng_randint(&ctx->rng, 1, st->volume);
+        for (int64_t i = 0; i < count && st->pending_len > 0; i++) {
+            fliers_launch(&st->drops, st->pending[--st->pending_len]);
+        }
+    }
+    fliers_tick(&st->drops);
+    return engine_frame(ctx);
 }
 
 static void spray_destroy(Effect *self) {
@@ -294,6 +261,11 @@ static void spray_destroy(Effect *self) {
     if (!st) {
         return;
     }
+    fliers_free(&st->drops);
+    for (size_t i = 0; i < st->scenes_len; i++) {
+        framemo_free(st->scenes[i]);
+    }
+    free(st->scenes);
     free(st->pending);
     free(st);
     free(self);

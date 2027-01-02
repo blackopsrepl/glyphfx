@@ -8,6 +8,7 @@
 #include "effects/registry.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/looks.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 #include "utils/strtab.h"
@@ -17,22 +18,61 @@ typedef enum {
     DECRYPT_DECRYPTING,
 } DecryptPhase;
 
+#define TYPING_LOOKS 5       // four blocks and a symbol, two ticks each
+#define TYPING_TICKS 9       // but the symbol plays for one
+#define FAST_FRAMES 80
+#define FAST_TICKS 2
+#define SLOW_MAX 15          // slow frames of a character, at most
+#define FOUND_TICKS 5
+#define CALENDAR 64u         // more ticks than any look lasts
+#define BLOCK 32u            // characters whose fast symbols lie together
+
+// Every character plays the same scenes from the same tick, so there are no
+// scenes: the random looks are kept as symbol numbers and painted by tick.
+typedef struct {
+    uint32_t row, column;
+    uint32_t palette;  // its ciphertext colour's row in cipher_looks
+    bool on_screen;
+    bool own;          // input colours replace the palette
+} CipherCell;
+
+typedef struct {
+    uint16_t symbol;
+    uint16_t ticks;
+} SlowFrame;
+
+// The phases after the fast one, whose looks last a random time.
+typedef struct {
+    const Frame *found;
+    uint32_t found_len;
+    uint32_t slow_at;    // the next look: a slow frame,
+    uint32_t slow_end;
+    uint32_t found_at;   // then the discovered ones
+    uint32_t next;       // in the same calendar day
+    CharId id;
+} CellLife;
+
 typedef struct {
     DecryptConfig config;
     StringList encrypted_symbols;
     SymbolId *encrypted_handles;  // encrypted_symbols, interned once
+    VisualHandle *cipher_looks;   // ciphertext colour x encrypted symbol, filled on first use
     SymbolId block_handles[4];    // the typing blocks
-    CharId *typing_pending;
-    size_t typing_len;
-    size_t typing_cap;
-    size_t typing_head;
-    CharId *decrypting_pending;
-    size_t decrypting_len;
-    size_t decrypting_cap;
     DecryptPhase phase;
-    ColorPair *final_colors;
-    bool *final_colors_present;
-    size_t final_colors_len;
+    CipherCell *cells;
+    CellLife *lives;
+    size_t len;
+    VisualHandle *typing;  // TYPING_LOOKS per cell
+    uint16_t *fast;        // blocks of BLOCK cells: FAST_FRAMES rows of their symbols
+    SlowFrame *slow;
+    LookRuns found;
+    size_t typed;
+    size_t typed_by[16];   // characters typed by the end of a frame, by frame number
+    uint64_t frame;
+    uint64_t typing_until;  // the last frame a typing scene plays in
+    uint64_t tick;          // of the decrypting phase
+    uint64_t last_tick;
+    uint32_t days[CALENDAR];  // the first cell whose look changes then, plus one
 } Decrypt;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -130,237 +170,89 @@ void decrypt_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
-static int decrypt_make_decrypting_scenes(Effect *self, EngineCtx *ctx, CharId id) {
-    Decrypt *st = self->state;
-    DecryptConfig *cfg = &st->config;
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
+// Every character draws from the same few (colour, symbol) looks, so each is
+// resolved once.
+static inline VisualHandle cipher_look(Decrypt *st, const EngineCtx *ctx, size_t at, size_t symbol) {
+    const CipherCell *cell = &st->cells[at];
+    VisualHandle *look = &st->cipher_looks[cell->palette + symbol];
+    if (*look && !cell->own) return *look;
+    const Color *color = &st->config.ciphertext_colors.items[cell->palette / st->encrypted_symbols.len];
+    VisualHandle made = look_make_fg(&ctx->terminal.arena.items[st->lives[at].id], st->encrypted_handles[symbol], color);
+    if (!cell->own) *look = made;
+    return made;
+}
 
-    EffectCharacter *ch = &ctx->terminal.arena.items[id];
-    bool has_input_fg = ch->animation.has_input_fg;
-    Color input_fg = ch->animation.input_fg_color;
-    bool has_input_bg = ch->animation.has_input_bg;
-    Color input_bg = ch->animation.input_bg_color;
-    bool uses_pre = ch->uses_input_preexisting_colors;
-    const char *input_symbol = ch->input_symbol;
+static inline void cell_show(Terminal *t, const CipherCell *cell, VisualHandle look) {
+    if (cell->on_screen) terminal_paint(t, cell->row, cell->column, look);
+}
 
-    animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, (Easing){0}, "fast_decrypt", uses_pre);
-    Scene *fast = (Scene *)om_get(&ch->animation.scenes, "fast_decrypt");
-    Color color = cfg->ciphertext_colors.items[rng_choice_index(&ctx->rng, cfg->ciphertext_colors.len)];
-    int rc = 0;
-    for (int i = 0; i < 80; i++) {
-        SymbolId symbol = st->encrypted_handles[rng_choice_index(&ctx->rng, st->encrypted_symbols.len)];
+static int fill_discovered(Scene *scene, const char *symbol, const ColorPair *colors, void *arg) {
+    (void)arg;
+    if (!colors->has_fg && !colors->has_bg) {
         VisualParams vp;
         memset(&vp, 0, sizeof(vp));
         vp.has_colors = true;
-        vp.colors.has_fg = true;
-        vp.colors.fg = color;
-        if (scene_add_frame_symbol(fast, symbol, 2, &vp) != 0) {
-            rc = -1;
-            break;
-        }
+        return scene_add_frame(scene, symbol, FOUND_TICKS, &vp);
     }
-
-    if (rc == 0) {
-        ch = &ctx->terminal.arena.items[id];
-        animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, (Easing){0}, "slow_decrypt",
-                            uses_pre);
-        Scene *slow = (Scene *)om_get(&ch->animation.scenes, "slow_decrypt");
-        int64_t count = rng_randint(&ctx->rng, 1, 15);
-        for (int64_t i = 0; i < count; i++) {
-            SymbolId symbol = st->encrypted_handles[rng_choice_index(&ctx->rng, st->encrypted_symbols.len)];
-            int64_t duration;
-            if (rng_randint(&ctx->rng, 0, 100) <= 30) {
-                duration = rng_randrange(&ctx->rng, 35, 60);
-            } else {
-                duration = rng_randrange(&ctx->rng, 3, 6);
-            }
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors.has_fg = true;
-            vp.colors.fg = color;
-            if (scene_add_frame_symbol(slow, symbol, duration, &vp) != 0) {
-                rc = -1;
-                break;
-            }
-        }
-    }
-
-    if (rc == 0) {
-        ch = &ctx->terminal.arena.items[id];
-        animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, (Easing){0}, "discovered",
-                            uses_pre);
-        Scene *scene = (Scene *)om_get(&ch->animation.scenes, "discovered");
-        Color white;
-        color_from_hex("ffffff", &white);
-        if (dynamic) {
-            Gradient fg_grad;
-            Gradient bg_grad;
-            bool has_fg_grad = false;
-            bool has_bg_grad = false;
-            if (has_input_fg) {
-                Color stops[2] = {white, input_fg};
-                if (gradient_with_steps(stops, 2, 10, false, &fg_grad) == 0) {
-                    has_fg_grad = true;
-                } else {
-                    rc = -1;
-                }
-            }
-            if (rc == 0 && has_input_bg) {
-                Color stops[2] = {white, input_bg};
-                if (gradient_with_steps(stops, 2, 10, false, &bg_grad) == 0) {
-                    has_bg_grad = true;
-                } else {
-                    rc = -1;
-                }
-            }
-            if (rc == 0) {
-                if (has_fg_grad || has_bg_grad) {
-                    const char *syms[1] = {input_symbol};
-                    if (scene_apply_gradient_to_symbols(scene, syms, 1, 5, has_fg_grad ? &fg_grad : NULL,
-                                                        has_bg_grad ? &bg_grad : NULL) != 0) {
-                        rc = -1;
-                    }
-                } else {
-                    VisualParams vp;
-                    memset(&vp, 0, sizeof(vp));
-                    vp.has_colors = true;
-                    if (scene_add_frame(scene, input_symbol, 5, &vp) != 0) {
-                        rc = -1;
-                    }
-                }
-            }
-            if (has_fg_grad) {
-                gradient_free(&fg_grad);
-            }
-            if (has_bg_grad) {
-                gradient_free(&bg_grad);
-            }
-        } else {
-            Color final_fg;
-            memset(&final_fg, 0, sizeof(final_fg));
-            if ((size_t)id < st->final_colors_len && st->final_colors_present[id]) {
-                final_fg = st->final_colors[id].fg;
-            }
-            Color stops[2] = {white, final_fg};
-            Gradient discovered_gradient;
-            if (gradient_with_steps(stops, 2, 10, false, &discovered_gradient) != 0) {
-                rc = -1;
-            } else {
-                const char *syms[1] = {input_symbol};
-                if (scene_apply_gradient_to_symbols(scene, syms, 1, 5, &discovered_gradient, NULL) != 0) {
-                    rc = -1;
-                }
-                gradient_free(&discovered_gradient);
-            }
-        }
-    }
-
-    return rc;
+    Color white;
+    color_from_hex("ffffff", &white);
+    return look_fade(scene, &symbol, 1, FOUND_TICKS, white, colors, 10);
 }
 
-static int decrypt_prepare_type(Effect *self, EngineCtx *ctx) {
-    Decrypt *st = self->state;
-    size_t n = 0;
-    CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
-    int rc = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
-        CharId id = characters[i];
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
-        bool uses_pre = ch->uses_input_preexisting_colors;
-        animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, (Easing){0}, "typing", uses_pre);
-        Scene *scene = (Scene *)om_get(&ch->animation.scenes, "typing");
+static void decrypt_prepare_type(Decrypt *st, EngineCtx *ctx) {
+    const ColorList *colors = &st->config.ciphertext_colors;
+    VisualHandle *look = st->typing;
+    for (size_t i = 0; i < st->len; i++) {
+        const EffectCharacter *ch = &ctx->terminal.arena.items[st->lives[i].id];
         for (size_t b = 0; b < 4; b++) {
-            Color color = st->config.ciphertext_colors.items[rng_choice_index(
-                &ctx->rng, st->config.ciphertext_colors.len)];
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors.has_fg = true;
-            vp.colors.fg = color;
-            if (scene_add_frame_symbol(scene, st->block_handles[b], 2, &vp) != 0) {
-                rc = -1;
-                break;
-            }
+            const Color *color = &colors->items[rng_choice_index(&ctx->rng, colors->len)];
+            *look++ = look_make_fg(ch, st->block_handles[b], color);
         }
-        if (rc == 0) {
-            SymbolId symbol = st->encrypted_handles[rng_choice_index(&ctx->rng, st->encrypted_symbols.len)];
-            Color color =
-                st->config.ciphertext_colors.items[rng_choice_index(&ctx->rng, st->config.ciphertext_colors.len)];
-            VisualParams vp;
-            memset(&vp, 0, sizeof(vp));
-            vp.has_colors = true;
-            vp.colors.has_fg = true;
-            vp.colors.fg = color;
-            if (scene_add_frame_symbol(scene, symbol, 1, &vp) != 0) {
-                rc = -1;
-            }
-        }
-        if (rc == 0) {
-            if (st->typing_len == st->typing_cap) {
-                size_t cap = st->typing_cap ? st->typing_cap * 2 : 64;
-                st->typing_pending = realloc(st->typing_pending, cap * sizeof(CharId));
-                st->typing_cap = cap;
-            }
-            st->typing_pending[st->typing_len++] = id;
-        }
+        SymbolId symbol = st->encrypted_handles[rng_choice_index(&ctx->rng, st->encrypted_symbols.len)];
+        *look++ = look_make_fg(ch, symbol, &colors->items[rng_choice_index(&ctx->rng, colors->len)]);
     }
-    free(characters);
-    return rc;
 }
 
-static int decrypt_prepare_decrypt(Effect *self, EngineCtx *ctx) {
-    Decrypt *st = self->state;
-    size_t n = 0;
-    CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
-    int rc = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
-        CharId id = characters[i];
-        if (decrypt_make_decrypting_scenes(self, ctx, id) != 0) {
-            rc = -1;
-            break;
-        }
-        CallerKey caller;
-        memset(&caller, 0, sizeof(caller));
-        caller.kind = CALLER_SCENE;
-        caller.id = "fast_decrypt";
-        EventAction action;
-        memset(&action, 0, sizeof(action));
-        action.kind = ACTION_ACTIVATE_SCENE;
-        action.has_id = true;
-        action.id = "slow_decrypt";
-        if (engine_register_event(ctx, id, EVENT_SCENE_COMPLETE, &caller, &action) != 0) {
-            rc = -1;
-            break;
-        }
-        memset(&caller, 0, sizeof(caller));
-        caller.kind = CALLER_SCENE;
-        caller.id = "slow_decrypt";
-        memset(&action, 0, sizeof(action));
-        action.kind = ACTION_ACTIVATE_SCENE;
-        action.has_id = true;
-        action.id = "discovered";
-        if (engine_register_event(ctx, id, EVENT_SCENE_COMPLETE, &caller, &action) != 0) {
-            rc = -1;
-            break;
-        }
-        engine_activate_scene(ctx, self, id, "fast_decrypt");
-        if (st->decrypting_len == st->decrypting_cap) {
-            size_t cap = st->decrypting_cap ? st->decrypting_cap * 2 : 64;
-            st->decrypting_pending = realloc(st->decrypting_pending, cap * sizeof(CharId));
-            st->decrypting_cap = cap;
-        }
-        st->decrypting_pending[st->decrypting_len++] = id;
+// FAST_FRAMES draws of rng_choice_index(rng, len) for a len of 2 or more. About
+// half are rejected at random, so that is counted instead of branched on.
+static void draw_fast(Rng *rng, size_t len, uint16_t *out) {
+    Rng local = *rng;
+    int shift = __builtin_clzll((unsigned long long)(len - 1));
+    for (size_t k = 0; k < FAST_FRAMES;) {
+        uint64_t symbol = rng_next_u64(&local) >> shift;
+        out[k * BLOCK] = (uint16_t)symbol;
+        k += symbol < len;
     }
-    free(characters);
-    return rc;
+    *rng = local;
+}
+
+static void decrypt_prepare_decrypt(Decrypt *st, EngineCtx *ctx) {
+    size_t symbols = st->encrypted_symbols.len;
+    Rng *rng = &ctx->rng;
+    uint32_t used = 0;
+    for (size_t i = 0; i < st->len; i++) {
+        CellLife *life = &st->lives[i];
+        st->cells[i].palette = (uint32_t)(rng_choice_index(rng, st->config.ciphertext_colors.len) * symbols);
+        draw_fast(rng, symbols, st->fast + i / BLOCK * BLOCK * FAST_FRAMES + i % BLOCK);
+        int64_t count = rng_randint(rng, 1, SLOW_MAX);
+        uint64_t ticks = FAST_FRAMES * FAST_TICKS + life->found_len * FOUND_TICKS;
+        life->slow_at = used;
+        for (int64_t k = 0; k < count; k++) {
+            SlowFrame *slow = &st->slow[used++];
+            slow->symbol = (uint16_t)rng_choice_index(rng, symbols);
+            bool lingers = rng_randint(rng, 0, 100) <= 30;
+            slow->ticks = (uint16_t)(lingers ? rng_randrange(rng, 35, 60) : rng_randrange(rng, 3, 6));
+            ticks += slow->ticks;
+        }
+        life->slow_end = used;
+        if (ticks > st->last_tick) st->last_tick = ticks;
+    }
 }
 
 static int decrypt_build(Effect *self, EngineCtx *ctx) {
     Decrypt *st = self->state;
     DecryptConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
 
     Gradient final_gradient;
     if (gradient_new(cfg->final_gradient_stops.items, cfg->final_gradient_stops.len,
@@ -369,26 +261,27 @@ static int decrypt_build(Effect *self, EngineCtx *ctx) {
         return -1;
     }
     CoordColorMap mapping;
-    if (gradient_build_coordinate_color_mapping(&final_gradient, ctx->terminal.canvas.text_bottom,
-                                                ctx->terminal.canvas.text_top, ctx->terminal.canvas.text_left,
-                                                ctx->terminal.canvas.text_right,
+    if (gradient_build_coordinate_color_mapping(&final_gradient, t->canvas.text_bottom, t->canvas.text_top,
+                                                t->canvas.text_left, t->canvas.text_right,
                                                 cfg->final_gradient_direction, &mapping) != 0) {
         gradient_free(&final_gradient);
         return -1;
     }
 
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
+    bool dynamic = t->config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
     size_t n = 0;
-    CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
+    CharId *characters = terminal_get_characters(t, &ctx->rng, character_filter_default(),
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
-
-    size_t arena_len = ctx->terminal.arena.len;
-    st->final_colors_len = arena_len;
-    st->final_colors = calloc(arena_len ? arena_len : 1, sizeof(ColorPair));
-    st->final_colors_present = calloc(arena_len ? arena_len : 1, sizeof(bool));
-    for (size_t i = 0; i < n; i++) {
-        CharId id = characters[i];
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    st->len = n;
+    st->cipher_looks = calloc(cfg->ciphertext_colors.len * st->encrypted_symbols.len + 1, sizeof(VisualHandle));
+    st->cells = calloc(n + 1, sizeof(CipherCell));
+    st->lives = calloc(n + 1, sizeof(CellLife));
+    st->typing = malloc((n + 1) * TYPING_LOOKS * sizeof(VisualHandle));
+    st->fast = malloc((n / BLOCK + 1) * BLOCK * FAST_FRAMES * sizeof(uint16_t));
+    st->slow = malloc((n + 1) * SLOW_MAX * sizeof(SlowFrame));
+    int rc = st->cipher_looks && st->cells && st->lives && st->typing && st->fast && st->slow ? 0 : -1;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        EffectCharacter *ch = &t->arena.items[characters[i]];
         ColorPair colors;
         memset(&colors, 0, sizeof(colors));
         if (dynamic) {
@@ -403,60 +296,114 @@ static int decrypt_build(Effect *self, EngineCtx *ctx) {
                 colors.fg = *mapped;
             }
         }
-        if ((size_t)id < st->final_colors_len) {
-            st->final_colors[id] = colors;
-            st->final_colors_present[id] = true;
-        }
+        FrameRun run;
+        rc = look_runs_get(&st->found, ch, &colors, fill_discovered, NULL, &run);
+        if (rc != 0) break;
+        st->lives[i].id = characters[i];
+        st->lives[i].found = run.frames;
+        st->lives[i].found_len = (uint32_t)run.len;
+        size_t row = 0;
+        size_t column = 0;
+        st->cells[i].on_screen = terminal_cell_at(t, ch->input_coord, &row, &column);
+        st->cells[i].own = look_is_own(ch);
+        st->cells[i].row = (uint32_t)row;
+        st->cells[i].column = (uint32_t)column;
     }
     free(characters);
-
-    int rc = decrypt_prepare_type(self, ctx);
-    if (rc == 0) {
-        rc = decrypt_prepare_decrypt(self, ctx);
-    }
-
     coordcolormap_free(&mapping);
     gradient_free(&final_gradient);
+    if (rc == 0) {
+        decrypt_prepare_type(st, ctx);
+        decrypt_prepare_decrypt(st, ctx);
+        terminal_take_grid(t);
+    }
     return rc;
+}
+
+static void paint_typing(Decrypt *st, Terminal *t) {
+    for (size_t k = 0; k < TYPING_LOOKS && k * 2 < st->frame; k++) {
+        uint64_t started = st->frame - k * 2;
+        for (size_t i = st->typed_by[(started - 1) % 16]; i < st->typed_by[started % 16]; i++) {
+            cell_show(t, &st->cells[i], st->typing[i * TYPING_LOOKS + k]);
+        }
+    }
+}
+
+static void paint_fast(Decrypt *st, EngineCtx *ctx, size_t frame) {
+    const CellPainter painter = cell_painter(&ctx->terminal);
+    const CipherCell *cells = st->cells;
+    const VisualHandle *looks = st->cipher_looks;
+    for (size_t first = 0; first < st->len; first += BLOCK) {
+        const uint16_t *symbols = st->fast + (first * FAST_FRAMES + frame * BLOCK);
+        size_t n = st->len - first < BLOCK ? st->len - first : BLOCK;
+        for (size_t k = 0; k < n; k++) {
+            const CipherCell *cell = &cells[first + k];
+            if (!cell->on_screen) continue;
+            VisualHandle look = looks[cell->palette + symbols[k]];
+            if (!look || cell->own) look = cipher_look(st, ctx, first + k, symbols[k]);
+            cell_paint(&painter, cell->row, cell->column, look);
+        }
+    }
+}
+
+// Shows the cell's next look and notes when the one after it is due. A look
+// stays for its ticks after the one it appeared on, as a scene's first does; the
+// scene's others appear a tick later and the next scene's on the last of them.
+static void life_step(Decrypt *st, EngineCtx *ctx, uint32_t at) {
+    CellLife *life = &st->lives[at];
+    Terminal *t = &ctx->terminal;
+    uint32_t wait;
+    if (life->slow_at < life->slow_end) {
+        const SlowFrame *slow = &st->slow[life->slow_at++];
+        cell_show(t, &st->cells[at], cipher_look(st, ctx, at, slow->symbol));
+        bool first = st->tick == FAST_FRAMES * FAST_TICKS;
+        bool last = life->slow_at == life->slow_end;
+        wait = slow->ticks + (first ? 1u : 0u) - (last ? 1u : 0u);
+    } else {
+        cell_show(t, &st->cells[at], life->found[life->found_at].visual);
+        wait = life->found_at == 0 ? FOUND_TICKS + 1 : FOUND_TICKS;
+        if (++life->found_at == life->found_len) return;
+    }
+    uint32_t *day = &st->days[(st->tick + wait) % CALENDAR];
+    life->next = *day;
+    *day = at + 1;
 }
 
 static const char *decrypt_next_frame(Effect *self, EngineCtx *ctx) {
     Decrypt *st = self->state;
     if (st->phase == DECRYPT_TYPING) {
-        if (st->typing_head < st->typing_len || !ac_is_empty(&ctx->active_characters)) {
-            if (st->typing_head < st->typing_len && rng_randint(&ctx->rng, 0, 100) <= 75) {
-                for (int64_t i = 0; i < st->config.typing_speed; i++) {
-                    if (st->typing_head < st->typing_len) {
-                        CharId next_character = st->typing_pending[st->typing_head++];
-                        terminal_set_character_visibility(&ctx->terminal, next_character, true);
-                        engine_activate_scene(ctx, self, next_character, "typing");
-                        ac_insert(&ctx->active_characters, next_character);
-                    }
-                }
+        if (st->typed < st->len || st->frame < st->typing_until) {
+            st->frame++;
+            if (st->typed < st->len && rng_randint(&ctx->rng, 0, 100) <= 75) {
+                size_t left = st->len - st->typed;
+                st->typed += (uint64_t)st->config.typing_speed < left ? (size_t)st->config.typing_speed : left;
+                st->typing_until = st->frame + TYPING_TICKS - 1;
             }
-            engine_update(ctx, self);
+            st->typed_by[st->frame % 16] = st->typed;
+            paint_typing(st, &ctx->terminal);
             return engine_frame(ctx);
         }
-        ac_clear(&ctx->active_characters);
-        ac_extend(&ctx->active_characters, st->decrypting_pending, st->decrypting_len);
-        CharId *active = NULL;
-        size_t active_len = 0;
-        ac_snapshot(&ctx->active_characters, &active, &active_len);
-        for (size_t i = 0; i < active_len; i++) {
-            engine_activate_scene(ctx, self, active[i], "fast_decrypt");
-        }
-        free(active);
         st->phase = DECRYPT_DECRYPTING;
     }
-
-    if (st->phase == DECRYPT_DECRYPTING) {
-        if (!ac_is_empty(&ctx->active_characters)) {
-            engine_update(ctx, self);
-            return engine_frame(ctx);
-        }
+    if (st->tick == st->last_tick) {
         return NULL;
     }
-    return NULL;
+    st->tick++;
+    if (st->tick < FAST_FRAMES * FAST_TICKS) {
+        if (st->tick % FAST_TICKS == 1) paint_fast(st, ctx, (size_t)(st->tick / FAST_TICKS));
+    } else if (st->tick == FAST_FRAMES * FAST_TICKS) {
+        for (size_t i = 0; i < st->len; i++) life_step(st, ctx, (uint32_t)i);
+    } else {
+        uint32_t *day = &st->days[st->tick % CALENDAR];
+        uint32_t at = *day;
+        *day = 0;
+        while (at) {
+            uint32_t next = st->lives[at - 1].next;
+            life_step(st, ctx, at - 1);
+            at = next;
+        }
+    }
+    return engine_frame(ctx);
 }
 
 static void decrypt_destroy(Effect *self) {
@@ -466,10 +413,13 @@ static void decrypt_destroy(Effect *self) {
     }
     free(st->encrypted_symbols.items);
     free(st->encrypted_handles);
-    free(st->typing_pending);
-    free(st->decrypting_pending);
-    free(st->final_colors);
-    free(st->final_colors_present);
+    free(st->cipher_looks);
+    free(st->cells);
+    free(st->lives);
+    free(st->typing);
+    free(st->fast);
+    free(st->slow);
+    look_runs_free(&st->found);
     free(st);
     free(self);
 }

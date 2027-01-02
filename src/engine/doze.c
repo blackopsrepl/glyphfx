@@ -10,12 +10,6 @@
 #include "engine/animation.h"
 #include "engine/ctx.h"
 
-// The longest doze computed at once. A doze re-arms on the tick that ends it,
-// so the cap only bounds the look-ahead walk, not the skipped work. Builds may
-// lower it (-DDOZE_MAX_TICKS=1) to exercise many more doze boundaries.
-#ifndef DOZE_MAX_TICKS
-#define DOZE_MAX_TICKS 4096
-#endif
 #ifndef DOZE_MIN_TICKS
 #define DOZE_MIN_TICKS 1
 #endif
@@ -34,6 +28,8 @@ void doze_free(Doze *d) {
     }
     free(d->bits);
     free(d->snapshot);
+    free(d->calm);
+    free(d->synced);
     free(d->until);
     free(d->scene);
     memset(d, 0, sizeof(*d));
@@ -62,6 +58,8 @@ bool doze_grow(Doze *d, size_t slots) {
     if (!grow_array((void **)&d->until, sizeof(uint32_t), d->nslots, cap) ||
         !grow_array((void **)&d->scene, sizeof(Scene *), d->nslots, cap) ||
         !grow_array((void **)&d->bits, sizeof(uint64_t), d->nwords, words) ||
+        !grow_array((void **)&d->calm, sizeof(uint64_t), d->nwords, words) ||
+        !grow_array((void **)&d->synced, sizeof(uint64_t), d->nwords, words) ||
         !grow_array((void **)&d->snapshot, sizeof(uint64_t), d->nwords, words)) {
         return false;
     }

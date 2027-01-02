@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "engine/ctx.h"
+#include "engine/pipeline.h"
 #include "utils/signals.h"
 
 int effect_dump(Effect *effect, EngineCtx *ctx, bool has_max_frames, uint64_t max_frames) {
@@ -61,6 +62,20 @@ int effect_run(Effect *effect, EngineCtx *ctx, bool tty_output, RunOutcome *out_
     RunOutcome outcome = RUN_COMPLETE;
     int write_error = 0;
     terminal_prep_canvas(&ctx->terminal, stdout);
+    bool changes = false;
+#ifndef _WIN32
+    // A terminal keeps what was drawn, so it only needs the cells that change.
+    // Not when the canvas may be larger than the window, where lines wrap or
+    // scroll; nor on Windows, which does not report a resize to repaint after.
+    changes = tty_output && !ctx->terminal.config.ignore_terminal_dimensions;
+#endif
+    // Paced frames are mostly waiting and wanted promptly: only an unpaced run
+    // writes on a second thread.
+    Pipeline *pipeline = NULL;
+    if ((changes || !tty_output) && !(clock_is_real(&ctx->clock) && ctx->terminal.config.frame_rate != 0)) {
+        pipeline = pipeline_start(&ctx->terminal, stdout, changes);
+    }
+    ctx->terminal.cells_only = pipeline || changes;
     for (;;) {
         RunOutcome stop = requested_stop(ctx, tty_output);
         if (stop != RUN_COMPLETE) {
@@ -77,12 +92,24 @@ int effect_run(Effect *effect, EngineCtx *ctx, bool tty_output, RunOutcome *out_
             break;
         }
         (void)frame;
-        if (terminal_emit_frame(&ctx->terminal, stdout) != 0 || ferror(stdout)) {
+        if (pipeline) {
+            if (!pipeline_submit(pipeline, &ctx->terminal)) break;
+            continue;
+        }
+        int emitted = ctx->terminal.cells_only ? terminal_emit_changes(&ctx->terminal, stdout)
+                                               : terminal_emit_frame(&ctx->terminal, stdout);
+        if (emitted != 0 || ferror(stdout)) {
             write_error = 1;
             break;
         }
     }
+    if (pipeline) {
+        ctx->terminal.updates = NULL;
+        ctx->terminal.cells_only = false;
+        if (!pipeline_finish(pipeline)) write_error = 1;
+    }
     if (outcome == RUN_RESIZED) {
+        for (size_t i = 0; i < ctx->rng_consumed; i++) (void)rng_next_u64(&ctx->rng);
         terminal_reset_canvas_area(&ctx->terminal, stdout);
     } else {
         terminal_restore_cursor(&ctx->terminal, stdout, "\n");

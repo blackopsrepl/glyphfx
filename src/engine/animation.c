@@ -42,7 +42,13 @@ static size_t g_scenes_cap;
 
 #define SCENE_POOL_RESERVE ((size_t)1 << 28)  // 256 MiB of address space
 
-static Scene *scene_pool_alloc(void) {
+// Scenes of one name play together, so each name fills its own runs of records.
+#define SCENE_BANKS 64u
+#define SCENE_RUN 64u
+static size_t g_bank_next[SCENE_BANKS];
+static size_t g_bank_end[SCENE_BANKS];
+
+static Scene *scene_pool_alloc(const char *name) {
     if (!g_scenes) {
         size_t bytes = SCENE_POOL_RESERVE;
 #if defined(__linux__)
@@ -64,17 +70,24 @@ static Scene *scene_pool_alloc(void) {
         size_t offset = (g_scenes_cap * sizeof(Scene) + align - 1) / align * align;
         g_scene_cold = (SceneCold *)((unsigned char *)g_scenes + offset);
     }
-    if (g_scenes_len == g_scenes_cap) {
-        return NULL;
+    size_t bank = (strtab_interned_handle(name) * UINT32_C(0x9E3779B1)) >> 26;
+    if (g_bank_next[bank] == g_bank_end[bank]) {
+        if (g_scenes_cap - g_scenes_len < SCENE_RUN) {
+            return NULL;
+        }
+        g_bank_next[bank] = g_scenes_len;
+        g_scenes_len += SCENE_RUN;
+        g_bank_end[bank] = g_scenes_len;
     }
-    Scene *scene = &g_scenes[g_scenes_len];
-    scene->cold = &g_scene_cold[g_scenes_len++];
+    size_t at = g_bank_next[bank]++;
+    Scene *scene = &g_scenes[at];
+    scene->cold = &g_scene_cold[at];
     return scene;
 }
 
 static Scene *scene_new(const char *scene_id, bool is_looping, bool has_sync, SyncMetric sync, bool has_ease,
                         Easing ease, bool no_color, bool use_xterm_colors) {
-    Scene *scene = scene_pool_alloc();
+    Scene *scene = scene_pool_alloc(scene_id);
     if (!scene) {
         return NULL;
     }
@@ -139,19 +152,6 @@ static bool frame_pool_init(void) {
     return true;
 }
 
-void frame_pool_free(void) {
-#if defined(__linux__)
-    if (g_frames) {
-        munmap(g_frames, FRAME_POOL_RESERVE);
-    }
-#else
-    free(g_frames);
-#endif
-    g_frames = NULL;
-    g_frames_len = 0;
-    g_frames_cap = 0;
-}
-
 // Room for `add` more frames at the scene's tail, which must be contiguous.
 static bool frame_pool_grow(Scene *scene, size_t add) {
     if (!frame_pool_init()) {
@@ -181,36 +181,14 @@ int scene_add_frame(Scene *scene, const char *symbol, int64_t duration, const Vi
     return scene_add_frame_symbol(scene, strtab_handle(symbol), duration, params_in);
 }
 
-int scene_add_frame_symbol(Scene *scene, SymbolId symbol, int64_t duration, const VisualParams *params_in) {
+bool scene_looks_shared(const Scene *scene) {
+    return !scene->cold->has_preexisting_colors && !scene->cold->preexisting_bold;
+}
+
+int scene_add_frame_visual(Scene *scene, VisualHandle visual, int64_t duration) {
     scene_wake(scene);
-    VisualParams params = *params_in;
-    if (scene->cold->has_preexisting_colors) {
-        params.colors = scene->cold->preexisting_colors;
-        params.has_colors = true;
-    }
-    if (scene->cold->preexisting_bold) {
-        params.bold = true;
-    }
-    bool cached_appearance = params.has_colors && !params.dim && !params.italic &&
-                             !params.underline && !params.blink && !params.reverse &&
-                             !params.hidden && !params.strike;
-    if (cached_appearance) {
-        // The appearance cache interns this look and resolves its terminal
-        // codes; keep the params key-equivalent and let it build the visual.
-        params.has_fg_code = false;
-        params.has_bg_code = false;
-    } else if (params.has_colors) {
-        params.has_fg_code =
-            resolve_color_code(params.colors.has_fg, &params.colors.fg, scene->cold->no_color, scene->cold->use_xterm_colors,
-                               &params.fg_code);
-        params.has_bg_code =
-            resolve_color_code(params.colors.has_bg, &params.colors.bg, scene->cold->no_color, scene->cold->use_xterm_colors,
-                               &params.bg_code);
-    } else {
-        params.has_fg_code = false;
-        params.has_bg_code = false;
-    }
-    if (duration < 1 || duration > INT64_MAX - scene->cold->easing_total_steps) {
+    SceneCold *cold = scene->cold;
+    if (duration < 1 || duration > INT64_MAX - cold->easing_total_steps) {
         return -1;
     }
     if (!frame_pool_grow(scene, 1)) {
@@ -220,14 +198,81 @@ int scene_add_frame_symbol(Scene *scene, SymbolId symbol, int64_t duration, cons
     // frame_pool_grow reserved this new slot; existing shared frames stay const.
     Frame *frame = (Frame *)&scene->all_frames[frame_index];
     memset(frame, 0, sizeof(*frame));
-    frame->visual = cached_appearance
-        ? visual_make_appearance_symbol(symbol, &params.colors, params.bold, scene->cold->no_color,
-                                        scene->cold->use_xterm_colors)
-        : visual_make_symbol(symbol, &params);
+    frame->visual = visual;
     frame->duration = duration;
-    scene->cold->easing_shape_for_len = 0;  // a later eased lookup re-resolves
-    scene->cold->easing_total_steps += duration;
+    cold->easing_shape_for_len = 0;  // a later eased lookup re-resolves
+    cold->easing_total_steps += duration;
     return 0;
+}
+
+int scene_add_frames(Scene *scene, const Frame *frames, size_t count, int64_t ticks) {
+    scene_wake(scene);
+    SceneCold *cold = scene->cold;
+    if (ticks > INT64_MAX - cold->easing_total_steps || !frame_pool_grow(scene, count)) return -1;
+    memcpy((Frame *)&scene->all_frames[scene->all_frames_len], frames, count * sizeof(Frame));
+    scene->all_frames_len += count;
+    cold->easing_shape_for_len = 0;
+    cold->easing_total_steps += ticks;
+    return 0;
+}
+
+int look_table_init(LookTable *t, char *const *symbols, size_t n_symbols, const Color *colors, size_t n_colors) {
+    t->symbols = strtab_handles(symbols, n_symbols);
+    t->colors = colors;
+    t->n_colors = n_colors;
+    t->looks = calloc(n_symbols * n_colors + 1, sizeof(VisualHandle));
+    return t->symbols && t->looks ? 0 : -1;
+}
+
+void look_table_free(LookTable *t) {
+    free(t->symbols);
+    free(t->looks);
+    memset(t, 0, sizeof(*t));
+}
+
+VisualHandle look_table_resolve(LookTable *t, const Scene *scene, size_t symbol, size_t color) {
+    ColorPair pair;
+    memset(&pair, 0, sizeof(pair));
+    pair.has_fg = true;
+    pair.fg = t->colors[color];
+    return t->looks[symbol * t->n_colors + color] = visual_make_appearance_symbol(
+               t->symbols[symbol], &pair, false, scene->cold->no_color, scene->cold->use_xterm_colors);
+}
+
+int scene_add_frame_symbol(Scene *scene, SymbolId symbol, int64_t duration, const VisualParams *params_in) {
+    const SceneCold *cold = scene->cold;
+    if ((params_in->has_colors || cold->has_preexisting_colors) && !params_in->dim && !params_in->italic &&
+        !params_in->underline && !params_in->blink && !params_in->reverse && !params_in->hidden &&
+        !params_in->strike) {
+        // The appearance cache interns this look and resolves its terminal
+        // codes, so the common frame never copies or completes the params.
+        const ColorPair *colors = cold->has_preexisting_colors ? &cold->preexisting_colors : &params_in->colors;
+        return scene_add_frame_visual(
+            scene,
+            visual_make_appearance_symbol(symbol, colors, params_in->bold || cold->preexisting_bold, cold->no_color,
+                                          cold->use_xterm_colors),
+            duration);
+    }
+    VisualParams params = *params_in;
+    if (cold->has_preexisting_colors) {
+        params.colors = cold->preexisting_colors;
+        params.has_colors = true;
+    }
+    if (cold->preexisting_bold) {
+        params.bold = true;
+    }
+    if (params.has_colors) {
+        params.has_fg_code =
+            resolve_color_code(params.colors.has_fg, &params.colors.fg, cold->no_color, cold->use_xterm_colors,
+                               &params.fg_code);
+        params.has_bg_code =
+            resolve_color_code(params.colors.has_bg, &params.colors.bg, cold->no_color, cold->use_xterm_colors,
+                               &params.bg_code);
+    } else {
+        params.has_fg_code = false;
+        params.has_bg_code = false;
+    }
+    return scene_add_frame_visual(scene, visual_make_symbol(symbol, &params), duration);
 }
 
 int scene_append_frames(Scene *dst, const Scene *src) {
@@ -342,7 +387,6 @@ bool iq_pop_front(IndexDeque *q, size_t *out) {
     return true;
 }
 
-
 bool iq_at(const IndexDeque *q, size_t index, size_t *out) {
     if (index >= q->len) {
         return false;
@@ -365,7 +409,6 @@ void iq_append(IndexDeque *dst, IndexDeque *src) {
         iq_push_back(dst, v);
     }
 }
-
 
 int scene_activate(const Scene *scene, VisualHandle *out, size_t *frame_index) {
     if (scene->head >= scene->all_frames_len) {
@@ -422,8 +465,89 @@ static size_t count_codepoints(const char *s) {
     return n;
 }
 
+// Runs made by scene_apply_gradient_to_symbols for one symbol. Characters that
+// share a glyph and a colour share the run: frames are immutable once added.
+// Direct mapped, so a run that is pushed out is merely built again.
+#define GRADIENT_RUNS 4096u
+
+typedef struct {
+    SymbolId symbol;  // 0 when empty
+    int64_t duration;
+    bool no_color, xterm;
+    size_t fg_len, bg_len;
+    Color *colors;  // fg, then bg
+    size_t colors_cap;
+    FrameRun run;
+} GradientRun;
+
+static GradientRun *g_gradient_runs;
+
+static uint64_t hash_colors(uint64_t h, const Gradient *g) {
+    if (!g) return h;
+    const unsigned char *at = (const unsigned char *)g->spectrum;
+    size_t n = g->len * sizeof(Color);
+    for (; n >= 8; at += 8, n -= 8) {
+        uint64_t word;
+        memcpy(&word, at, 8);
+        h = (h ^ word) * UINT64_C(0x9e3779b97f4a7c15);
+        h ^= h >> 32;
+    }
+    for (; n; at++, n--) h = (h ^ *at) * UINT64_C(0x9e3779b97f4a7c15);
+    return h ^ (h >> 29);
+}
+
+static bool same_colors(const Color *kept, const Gradient *g, size_t len) {
+    return (g ? g->len : 0) == len && (!len || memcmp(kept, g->spectrum, len * sizeof(Color)) == 0);
+}
+
+static int gradient_frames(Scene *scene, const char *const *symbols, size_t n_symbols, int64_t duration,
+                           const Gradient *fg, const Gradient *bg);
+
 int scene_apply_gradient_to_symbols(Scene *scene, const char *const *symbols, size_t n_symbols, int64_t duration,
                                     const Gradient *fg, const Gradient *bg) {
+    const SceneCold *cold = scene->cold;
+    if (n_symbols != 1 || scene->all_frames_len || cold->has_preexisting_colors || cold->preexisting_bold) {
+        return gradient_frames(scene, symbols, n_symbols, duration, fg, bg);
+    }
+    if (!g_gradient_runs) {
+        g_gradient_runs = calloc(GRADIENT_RUNS, sizeof(GradientRun));
+    }
+    SymbolId symbol = strtab_handle(symbols[0]);
+    if (!g_gradient_runs || !symbol) {
+        return gradient_frames(scene, symbols, n_symbols, duration, fg, bg);
+    }
+    uint64_t h = hash_colors(hash_colors((uint64_t)symbol << 32 ^ (uint64_t)duration, fg) + 1, bg);
+    GradientRun *memo = &g_gradient_runs[h & (GRADIENT_RUNS - 1)];
+    if (memo->symbol == symbol && memo->duration == duration && memo->no_color == cold->no_color &&
+        memo->xterm == cold->use_xterm_colors && same_colors(memo->colors, fg, memo->fg_len) &&
+        same_colors(memo->colors + memo->fg_len, bg, memo->bg_len)) {
+        return scene_set_frame_run(scene, memo->run);
+    }
+    int rc = gradient_frames(scene, symbols, n_symbols, duration, fg, bg);
+    if (rc != 0) return rc;
+    size_t fg_len = fg ? fg->len : 0;
+    size_t bg_len = bg ? bg->len : 0;
+    memo->symbol = 0;
+    if (fg_len + bg_len > memo->colors_cap) {
+        Color *grown = realloc(memo->colors, (fg_len + bg_len) * sizeof(Color));
+        if (!grown) return 0;
+        memo->colors = grown;
+        memo->colors_cap = fg_len + bg_len;
+    }
+    if (fg_len) memcpy(memo->colors, fg->spectrum, fg_len * sizeof(Color));
+    if (bg_len) memcpy(memo->colors + fg_len, bg->spectrum, bg_len * sizeof(Color));
+    memo->fg_len = fg_len;
+    memo->bg_len = bg_len;
+    memo->duration = duration;
+    memo->no_color = cold->no_color;
+    memo->xterm = cold->use_xterm_colors;
+    memo->run = scene_frame_run(scene);
+    memo->symbol = symbol;
+    return 0;
+}
+
+static int gradient_frames(Scene *scene, const char *const *symbols, size_t n_symbols, int64_t duration,
+                           const Gradient *fg, const Gradient *bg) {
     bool fg_has = fg && fg->len > 0;
     bool bg_has = bg && bg->len > 0;
     if (!fg && !bg) {
@@ -827,13 +951,13 @@ const int32_t *eased_frame_seq(const Easing *ease, int64_t total_steps) {
     return seq->vals;
 }
 
-
 void animation_init(Animation *anim, const char *input_symbol) {
     memset(anim, 0, sizeof(*anim));
     om_init(&anim->scenes);
     anim->input_symbol = strtab_handle(input_symbol);
     anim->existing_color_handling = EXISTING_COLOR_IGNORE;
-    anim->current_visual = visual_make_symbol(anim->input_symbol, &(VisualParams){0});
+    VisualHandle plain = visual_make_symbol(anim->input_symbol, &(VisualParams){0});
+    anim->current_visual = plain ? plain : VISUAL_NOTHING;
 }
 
 void animation_free(Animation *anim) {
@@ -858,28 +982,37 @@ void animation_set_appearance(Animation *anim, bool uses_input_preexisting_color
 void animation_set_appearance_symbol(Animation *anim, bool uses_input_preexisting_colors, SymbolId use_symbol,
                                      const ColorPair *colors) {
     doze_wake((CharId)anim->render_id);
-    ColorPair effective;
-    if (colors) {
-        effective = *colors;
-    } else {
-        memset(&effective, 0, sizeof(effective));
-    }
+    ColorPair own;
     bool bold = false;
     if (anim->existing_color_handling == EXISTING_COLOR_ALWAYS && uses_input_preexisting_colors) {
-        effective.has_fg = anim->has_input_fg;
-        effective.fg = anim->input_fg_color;
-        effective.has_bg = anim->has_input_bg;
-        effective.bg = anim->input_bg_color;
+        memset(&own, 0, sizeof(own));
+        own.has_fg = anim->has_input_fg;
+        own.fg = anim->input_fg_color;
+        own.has_bg = anim->has_input_bg;
+        own.bg = anim->input_bg_color;
         bold = anim->input_bold;
+        colors = &own;
+    } else if (!colors) {
+        memset(&own, 0, sizeof(own));
+        colors = &own;
     }
 
-    VisualHandle next = visual_make_appearance_symbol(use_symbol, &effective, bold,
+    VisualHandle next = visual_make_appearance_symbol(use_symbol, colors, bold,
                                               anim->no_color, anim->use_xterm_colors);
     if (next == 0 || next == anim->current_visual) {
         return;
     }
     anim->current_visual = next;
     renderer_handle((CharId)anim->render_id, next);
+}
+
+void animation_show_visual(Animation *anim, VisualHandle visual) {
+    doze_wake((CharId)anim->render_id);
+    if (visual == 0 || visual == anim->current_visual) {
+        return;
+    }
+    anim->current_visual = visual;
+    renderer_handle((CharId)anim->render_id, visual);
 }
 
 const char *animation_new_scene(Animation *anim, bool is_looping, bool has_sync, SyncMetric sync, bool has_ease,

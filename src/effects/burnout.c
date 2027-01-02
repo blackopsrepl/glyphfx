@@ -14,6 +14,17 @@
 #define IGNITE_SHARE 0.15
 // Sparks rise this many rows per frame.
 #define SPARK_RISE 0.083
+// Ages past this many frames are restyled without the per-age cache.
+#define MAX_CACHED_AGE 4096
+
+// What an age looks like. Every burning character (or spark) of the same age
+// shares its colours, and its visual too once the glyph is the age's own.
+typedef struct {
+    bool ready;
+    Color fg;
+    Color bg;
+    VisualHandle visual;  // 0 when the glyph is the character's own, or looks are not shared
+} AgeLook;
 
 typedef struct {
     BurnoutConfig config;
@@ -23,6 +34,10 @@ typedef struct {
     SymbolId *burn_symbols;  // config burn symbols, interned once
     SymbolId spark_hot;      // "*"
     SymbolId spark_cool;     // "·"
+    AgeLook *burn_looks;
+    size_t n_burn_looks;
+    AgeLook *spark_looks;
+    size_t n_spark_looks;
     int64_t frame;
     int64_t last_frame;
 } Burnout;
@@ -74,7 +89,11 @@ static int burnout_build(Effect *self, EngineCtx *ctx) {
     st->spark_hot = strtab_handle("*");
     st->spark_cool = strtab_handle("·");
     size_t *index_of = calloc(ctx->terminal.arena.len + 1, sizeof(size_t));
-    if (!st->ignite || !st->spark || !st->burn_symbols || !index_of) {
+    st->n_burn_looks = (size_t)(cfg->burn_frames < MAX_CACHED_AGE ? cfg->burn_frames : MAX_CACHED_AGE);
+    st->n_spark_looks = (size_t)(cfg->spark_frames < MAX_CACHED_AGE ? cfg->spark_frames : MAX_CACHED_AGE);
+    st->burn_looks = calloc(st->n_burn_looks + 1, sizeof(AgeLook));
+    st->spark_looks = calloc(st->n_spark_looks + 1, sizeof(AgeLook));
+    if (!st->ignite || !st->spark || !st->burn_symbols || !index_of || !st->burn_looks || !st->spark_looks) {
         free(index_of);
         return -1;
     }
@@ -123,16 +142,38 @@ static void burn_char(EngineCtx *ctx, Burnout *st, size_t i, int64_t age) {
         return;
     }
     double p = (double)age / (double)cfg->burn_frames;
+    AgeLook *look = (size_t)age < st->n_burn_looks ? &st->burn_looks[age] : NULL;
+    if (look && look->visual) {
+        orig_show(ctx, id, look->visual);
+        return;
+    }
     SymbolId symbol = orig_input_symbol(ctx, id);
+    bool own_glyph = true;
     if (p >= IGNITE_SHARE && cfg->burn_symbols.len) {
         size_t n = cfg->burn_symbols.len;
         size_t s = (size_t)((p - IGNITE_SHARE) / (1.0 - IGNITE_SHARE) * (double)n);
         symbol = st->burn_symbols[s < n ? s : n - 1];
+        own_glyph = false;
     }
-    Color fg = orig_ramp(cfg->ember_colors.items, cfg->ember_colors.len, p);
-    Color hot = orig_ramp(cfg->ember_colors.items, cfg->ember_colors.len, 0.66);
-    Color bg = orig_mix(&ctx->terminal.config.terminal_background_color, &hot, (1.0 - p) * 0.35);
-    orig_look(ctx, id, symbol, &fg, p < 0.9 ? &bg : NULL);
+    AgeLook fresh;
+    if (!look) {
+        fresh.ready = false;
+        look = &fresh;
+    }
+    if (!look->ready) {
+        Color hot = orig_ramp(cfg->ember_colors.items, cfg->ember_colors.len, 0.66);
+        look->fg = orig_ramp(cfg->ember_colors.items, cfg->ember_colors.len, p);
+        look->bg = orig_mix(&ctx->terminal.config.terminal_background_color, &hot, (1.0 - p) * 0.35);
+        look->visual = 0;
+        look->ready = true;
+    }
+    const Color *bg = p < 0.9 ? &look->bg : NULL;
+    if (!own_glyph && orig_looks_shared(ctx)) {
+        look->visual = orig_visual(ctx, symbol, &look->fg, bg);
+        orig_show(ctx, id, look->visual);
+        return;
+    }
+    orig_look(ctx, id, symbol, &look->fg, bg);
 }
 
 static void move_spark(EngineCtx *ctx, Burnout *st, size_t i, int64_t age) {
@@ -148,8 +189,18 @@ static void move_spark(EngineCtx *ctx, Burnout *st, size_t i, int64_t age) {
     double x = (double)ch->input_coord.column + sin(fs * 0.1 + (double)i) * 0.8;
     double y = (double)ch->input_coord.row + fs * SPARK_RISE;
     double p = fs / (double)cfg->spark_frames;
-    Color c = orig_ramp(cfg->ember_colors.items, cfg->ember_colors.len, 0.3 + 0.7 * p);
-    orig_look(ctx, sid, p < 0.33 ? st->spark_hot : st->spark_cool, &c, NULL);
+    AgeLook *look = (size_t)sa < st->n_spark_looks ? &st->spark_looks[sa] : NULL;
+    if (look && look->visual) {
+        orig_show(ctx, sid, look->visual);
+    } else {
+        // Sparks are added characters: no input colours can override the look.
+        Color c = orig_ramp(cfg->ember_colors.items, cfg->ember_colors.len, 0.3 + 0.7 * p);
+        VisualHandle visual = orig_visual(ctx, p < 0.33 ? st->spark_hot : st->spark_cool, &c, NULL);
+        if (look) {
+            look->visual = visual;
+        }
+        orig_show(ctx, sid, visual);
+    }
     orig_place(ctx, sid, coord_new((int64_t)floor(x + 0.5), (int64_t)floor(y + 0.5)));
 }
 
@@ -182,6 +233,8 @@ static void burnout_destroy(Effect *self) {
     free(st->ignite);
     free(st->spark);
     free(st->burn_symbols);
+    free(st->burn_looks);
+    free(st->spark_looks);
     free(st);
     free(self);
 }

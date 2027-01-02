@@ -48,7 +48,9 @@ typedef struct {
 } Canvas;
 
 Canvas canvas_new(int64_t top, int64_t right);
-bool canvas_coord_is_in_canvas(const Canvas *c, Coord coord);
+static inline bool canvas_coord_is_in_canvas(const Canvas *c, Coord coord) {
+    return c->left <= coord.column && coord.column <= c->right && c->bottom <= coord.row && coord.row <= c->top;
+}
 bool canvas_coord_is_in_text(const Canvas *c, Coord coord);
 
 int64_t canvas_random_column(const Canvas *c, Rng *rng, bool within_text_boundary);

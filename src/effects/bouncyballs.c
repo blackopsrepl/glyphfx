@@ -7,6 +7,7 @@
 #include "effects/registry.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/stage.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 #include "utils/strtab.h"
@@ -16,6 +17,14 @@ typedef struct {
     CharId *items;
     size_t len;
 } BouncyBallRowGroup;
+
+// A character as a ball: one drop, then a fade into its own symbol.
+typedef struct {
+    Glide path;
+    const LookRun *fade;
+    uint32_t character_id;
+    VisualHandle look;
+} Ball;
 
 typedef struct {
     BouncyBallsConfig config;
@@ -30,7 +39,19 @@ typedef struct {
     bool *final_colors_present;
     size_t final_colors_len;
     int64_t ball_delay;
+    // Without input colours to respect, balls are drawn on a stage and no
+    // character runs in the engine.
+    bool staged;
+    Stage stage;
+    EaseCurve curve;
+    LookRuns fades;
+    Ball *balls;         // by arena slot
+    Ball *falling;
+    size_t falling_len;
 } BouncyBalls;
+
+#define FADE_STEPS 10
+#define FADE_TICKS 6
 
 static void push_color_default(ColorList *list, const char *hex) {
     if (list->len == list->cap) {
@@ -101,17 +122,61 @@ void bouncyballs_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
-static void bouncyballs_stable_sort_by_row(CharId *ids, size_t n, const Arena *arena) {
-    for (size_t i = 1; i < n; i++) {
-        CharId key = ids[i];
-        int64_t key_row = arena->items[key].input_coord.row;
-        size_t j = i;
-        while (j > 0 && arena->items[ids[j - 1]].input_coord.row > key_row) {
-            ids[j] = ids[j - 1];
-            j--;
-        }
-        ids[j] = key;
+// Draws the same random numbers as the per-character build, in its order.
+static int bouncyballs_build_staged(BouncyBalls *st, EngineCtx *ctx, const CoordColorMap *mapping,
+                                    const CharId *characters, size_t n) {
+    const BouncyBallsConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
+    size_t n_colors = cfg->ball_colors.len;
+    st->staged = true;
+    ease_curve_init(&st->curve, cfg->movement_easing);
+    stage_runs_init(&st->fades, t);
+    st->balls = malloc((t->arena.len + 1) * sizeof(Ball));
+    st->falling = malloc((n + 1) * sizeof(Ball));
+    VisualHandle *looks = calloc(cfg->ball_symbols.len * n_colors + 1, sizeof(VisualHandle));
+    int rc = st->balls && st->falling && looks && stage_init(&st->stage, t, n) == 0 ? 0 : -1;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        const EffectCharacter *ch = &t->arena.items[characters[i]];
+        Ball *ball = &st->balls[characters[i]];
+        const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+        Color final;
+        memset(&final, 0, sizeof(final));
+        if (mapped) final = *mapped;
+        size_t c = rng_choice_index(&ctx->rng, n_colors);
+        size_t s = rng_choice_index(&ctx->rng, cfg->ball_symbols.len);
+        const Color *color = &cfg->ball_colors.items[c];
+        VisualHandle *look = &looks[s * n_colors + c];
+        if (!*look) *look = look_of(t, strtab_handle(cfg->ball_symbols.items[s]), color);
+        ball->look = *look ? *look : ch->animation.current_visual;
+        ball->fade = stage_runs_fade(&st->fades, strtab_interned_handle(ch->input_symbol), color, &final, FADE_STEPS);
+        if (!ball->fade) rc = -1;
+        ball->character_id = ch->character_id;
+        int64_t drop_row = (int64_t)((double)t->canvas.top * rng_uniform(&ctx->rng, 1.0, 1.5));
+        glide_start(&ball->path, &st->curve, cfg->movement_speed, coord_new(ch->input_coord.column, drop_row),
+                    ch->input_coord);
+        st->pending[i] = characters[i];
     }
+    free(looks);
+    return rc;
+}
+
+static void bouncyballs_draw(BouncyBalls *st) {
+    Stage *s = &st->stage;
+    stage_begin(s);
+    for (size_t i = 0; i < st->falling_len;) {
+        Ball *ball = &st->falling[i];
+        Spot at = glide_step(&ball->path);
+        uint32_t cell = stage_cell(s, at.column, at.row);
+        uint32_t rank = stage_rank(0, ball->character_id);
+        if (glide_over(&ball->path)) {
+            stage_land(s, cell, rank, ball->fade, FADE_TICKS, s->now);
+            *ball = st->falling[--st->falling_len];
+        } else {
+            stage_put(s, cell, rank, ball->look);
+            i++;
+        }
+    }
+    stage_end(s);
 }
 
 static int bouncyballs_build(Effect *self, EngineCtx *ctx) {
@@ -139,18 +204,22 @@ static int bouncyballs_build(Effect *self, EngineCtx *ctx) {
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
 
     size_t arena_len = ctx->terminal.arena.len;
+    st->pending = malloc((n ? n : 1) * sizeof(CharId));
+    int rc = st->pending ? 0 : -1;
+    if (rc == 0 && ctx->terminal.config.existing_color_handling == EXISTING_COLOR_IGNORE) {
+        rc = bouncyballs_build_staged(st, ctx, &mapping, characters, n);
+        arena_len = 0;
+    }
     st->final_colors_len = arena_len;
     st->final_colors = calloc(arena_len ? arena_len : 1, sizeof(Color));
     st->final_colors_present = calloc(arena_len ? arena_len : 1, sizeof(bool));
-    st->pending = malloc((n ? n : 1) * sizeof(CharId));
 
     int64_t canvas_top = ctx->terminal.canvas.top;
     Easing no_ease;
     memset(&no_ease, 0, sizeof(no_ease));
 
-    int rc = 0;
-    size_t pending_count = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
+    size_t pending_count = st->staged ? n : 0;
+    for (size_t i = 0; i < n && rc == 0 && !st->staged; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
         Coord input_coord = ch->input_coord;
@@ -301,7 +370,7 @@ static int bouncyballs_build(Effect *self, EngineCtx *ctx) {
         for (size_t i = 0; i < pending_count; i++) {
             sorted[i] = st->pending[i];
         }
-        bouncyballs_stable_sort_by_row(sorted, pending_count, &ctx->terminal.arena);
+        terminal_sort_by_row(&ctx->terminal, sorted, pending_count);
 
         size_t group_cap = 0;
         size_t gi = 0;
@@ -338,7 +407,8 @@ static int bouncyballs_build(Effect *self, EngineCtx *ctx) {
 static const char *bouncyballs_next_frame(Effect *self, EngineCtx *ctx) {
     BouncyBalls *st = self->state;
     bool groups_remaining = st->groups_head < st->groups_len;
-    if (groups_remaining || !ac_is_empty(&ctx->active_characters) || st->pending_len > 0) {
+    if (groups_remaining || !ac_is_empty(&ctx->active_characters) || st->pending_len > 0 || st->falling_len > 0 ||
+        st->stage.fades_len > 0) {
         if (st->pending_len == 0 && groups_remaining) {
             BouncyBallRowGroup *group = &st->groups[st->groups_head++];
             for (size_t i = 0; i < group->len; i++) {
@@ -358,6 +428,10 @@ static const char *bouncyballs_next_frame(Effect *self, EngineCtx *ctx) {
                     memmove(&st->pending[index], &st->pending[index + 1],
                             (st->pending_len - (size_t)index - 1) * sizeof(CharId));
                     st->pending_len--;
+                    if (st->staged) {
+                        st->falling[st->falling_len++] = st->balls[id];
+                        continue;
+                    }
                     terminal_set_character_visibility(&ctx->terminal, id, true);
                     ac_insert(&ctx->active_characters, id);
                 }
@@ -366,7 +440,11 @@ static const char *bouncyballs_next_frame(Effect *self, EngineCtx *ctx) {
                 st->ball_delay -= 1;
             }
         }
-        engine_update(ctx, self);
+        if (st->staged) {
+            bouncyballs_draw(st);
+        } else {
+            engine_update(ctx, self);
+        }
         return engine_frame(ctx);
     }
     return NULL;
@@ -384,6 +462,11 @@ static void bouncyballs_destroy(Effect *self) {
     free(st->groups);
     free(st->final_colors);
     free(st->final_colors_present);
+    stage_free(&st->stage);
+    ease_curve_free(&st->curve);
+    stage_runs_free(&st->fades);
+    free(st->balls);
+    free(st->falling);
     free(st);
     free(self);
 }

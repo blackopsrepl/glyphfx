@@ -7,22 +7,18 @@
 #include "effects/registry.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/fliers.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 
 typedef struct {
-    CharId *items;
-    size_t len;
-} PourGroup;
-
-typedef struct {
     PourConfig config;
-    PourGroup *pending;
-    size_t pending_len;
-    size_t pending_cap;
-    size_t pending_head;
-    PourGroup current;
-    size_t current_index;
+    Fliers drops;       // one line of text after another
+    FrameMemo *scenes;  // by symbol and final colour
+    size_t *line_ends;
+    size_t lines_len;
+    size_t lines_head;  // lines taken up
+    size_t poured;      // drops of the line in hand
     int64_t gap;
 } Pour;
 
@@ -94,41 +90,87 @@ void pour_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
-static void pour_push_group(Pour *st, const CharId *items, size_t len, bool reverse) {
-    if (st->pending_len == st->pending_cap) {
-        size_t cap = st->pending_cap ? st->pending_cap * 2 : 8;
-        PourGroup *grown = realloc(st->pending, cap * sizeof(PourGroup));
-        if (!grown) {
-            return;
+// The character's gradient from the starting colour to its own. Frames depend
+// only on the symbol and its final colour unless the input's colours come into it.
+static int pour_scene(Pour *st, EngineCtx *ctx, const CoordColorMap *mapping, CharId id, FrameRun *out) {
+    const PourConfig *cfg = &st->config;
+    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    ExistingColorHandling handling = ctx->terminal.config.existing_color_handling;
+    bool dynamic = handling == EXISTING_COLOR_DYNAMIC;
+    bool shared = !dynamic && !(handling == EXISTING_COLOR_ALWAYS && ch->uses_input_preexisting_colors);
+    ColorPair final_colors;
+    memset(&final_colors, 0, sizeof(final_colors));
+    if (dynamic) {
+        final_colors.has_fg = ch->animation.has_input_fg;
+        final_colors.fg = ch->animation.input_fg_color;
+        final_colors.has_bg = ch->animation.has_input_bg;
+        final_colors.bg = ch->animation.input_bg_color;
+    } else {
+        const Color *cc = coordcolormap_get(mapping, ch->input_coord);
+        final_colors.has_fg = true;
+        if (cc) {
+            final_colors.fg = *cc;
         }
-        st->pending = grown;
-        st->pending_cap = cap;
     }
-    CharId *copy = malloc((len ? len : 1) * sizeof(CharId));
-    for (size_t i = 0; i < len; i++) {
-        copy[i] = reverse ? items[len - 1 - i] : items[i];
+    if (shared) {
+        const FrameRun *known = framemo_get_run(st->scenes, ch->input_symbol, final_colors.fg);
+        if (known) {
+            *out = *known;
+            return 0;
+        }
     }
-    st->pending[st->pending_len].items = copy;
-    st->pending[st->pending_len].len = len;
-    st->pending_len++;
+    Easing no_ease;
+    memset(&no_ease, 0, sizeof(no_ease));
+    const char *name = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease, "",
+                                           ch->uses_input_preexisting_colors);
+    Scene *scene = name ? (Scene *)om_get(&ch->animation.scenes, name) : NULL;
+    if (!scene) return -1;
+    int rc = 0;
+    if (final_colors.has_fg || final_colors.has_bg) {
+        const int64_t ten = 10;
+        const int64_t *steps = dynamic ? &ten : cfg->final_gradient_steps.items;
+        size_t n_steps = dynamic ? 1 : cfg->final_gradient_steps.len;
+        Color fg_stops[2] = {cfg->starting_color, final_colors.fg};
+        Color bg_stops[2] = {cfg->starting_color, final_colors.bg};
+        Gradient fg = {NULL, 0};
+        Gradient bg = {NULL, 0};
+        const char *symbols[1] = {ch->input_symbol};
+        if ((final_colors.has_fg && gradient_new(fg_stops, 2, steps, n_steps, false, false, &fg) != 0) ||
+            (final_colors.has_bg && gradient_new(bg_stops, 2, steps, n_steps, false, false, &bg) != 0) ||
+            scene_apply_gradient_to_symbols(scene, symbols, 1, cfg->final_gradient_frames,
+                                            final_colors.has_fg ? &fg : NULL, final_colors.has_bg ? &bg : NULL) != 0) {
+            rc = -1;
+        }
+        gradient_free(&fg);
+        gradient_free(&bg);
+    } else {
+        VisualParams vp;
+        memset(&vp, 0, sizeof(vp));
+        vp.has_colors = true;
+        rc = scene_add_frame(scene, ch->input_symbol, cfg->final_gradient_frames, &vp);
+    }
+    if (rc == 0 && shared) rc = framemo_put(st->scenes, ch->input_symbol, final_colors.fg, scene);
+    *out = scene_frame_run(scene);
+    return rc;
 }
 
-// pending_groups.remove(0): transfer ownership of the head group to current.
-static void pour_load_next(Pour *st) {
-    if (st->pending_head >= st->pending_len) {
-        return;
+static Coord pour_start(const Canvas *canvas, PourDirection direction, Coord input_coord) {
+    switch (direction) {
+        case POUR_DOWN:
+            return coord_new(input_coord.column, canvas->top);
+        case POUR_UP:
+            return coord_new(input_coord.column, canvas->bottom);
+        case POUR_LEFT:
+            return coord_new(canvas->right, input_coord.row);
+        case POUR_RIGHT:
+        default:
+            return coord_new(canvas->left, input_coord.row);
     }
-    st->current = st->pending[st->pending_head];
-    st->pending[st->pending_head].items = NULL;
-    st->pending[st->pending_head].len = 0;
-    st->pending_head++;
-    st->current_index = 0;
 }
 
 static int pour_build(Effect *self, EngineCtx *ctx) {
     Pour *st = self->state;
     PourConfig *cfg = &st->config;
-    PourDirection pour_direction = cfg->pour_direction;
 
     Gradient final_gradient;
     if (gradient_new(cfg->final_gradient_stops.items, cfg->final_gradient_stops.len,
@@ -145,14 +187,8 @@ static int pour_build(Effect *self, EngineCtx *ctx) {
         return -1;
     }
 
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
-    size_t n = 0;
-    CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
-    free(characters);
-
     CharacterGroup grouping;
-    switch (pour_direction) {
+    switch (cfg->pour_direction) {
         case POUR_DOWN:
             grouping = CG_ROW_BOTTOM_TO_TOP;
             break;
@@ -167,181 +203,64 @@ static int pour_build(Effect *self, EngineCtx *ctx) {
             grouping = CG_COLUMN_RIGHT_TO_LEFT;
             break;
     }
-    CharIdGrouping groups = terminal_get_characters_grouped(&ctx->terminal, character_filter_default(), grouping);
-
-    Easing no_ease;
-    memset(&no_ease, 0, sizeof(no_ease));
-
-    int rc = 0;
-    for (size_t gi = 0; gi < groups.len && rc == 0; gi++) {
-        CharIdBucket *group = &groups.buckets[gi];
-        for (size_t k = 0; k < group->len && rc == 0; k++) {
-            CharId id = group->items[k];
-            terminal_set_character_visibility(&ctx->terminal, id, false);
-            EffectCharacter *ch = &ctx->terminal.arena.items[id];
-            Coord input_coord = ch->input_coord;
-            const char *input_symbol = ch->input_symbol;
-            bool uses_pre = ch->uses_input_preexisting_colors;
-
-            Coord start_coord;
-            switch (pour_direction) {
-                case POUR_DOWN:
-                    start_coord = coord_new(input_coord.column, ctx->terminal.canvas.top);
-                    break;
-                case POUR_UP:
-                    start_coord = coord_new(input_coord.column, ctx->terminal.canvas.bottom);
-                    break;
-                case POUR_LEFT:
-                    start_coord = coord_new(ctx->terminal.canvas.right, input_coord.row);
-                    break;
-                case POUR_RIGHT:
-                default:
-                    start_coord = coord_new(ctx->terminal.canvas.left, input_coord.row);
-                    break;
-            }
-            motion_set_coordinate(&ctx->terminal.arena.items[id].motion, start_coord);
+    CharIdGrouping lines = terminal_get_characters_grouped(&ctx->terminal, character_filter_default(), grouping);
+    size_t n = 0;
+    for (size_t i = 0; i < lines.len; i++) n += lines.buckets[i].len;
+    st->line_ends = malloc((lines.len + 1) * sizeof(size_t));
+    st->scenes = framemo_new();
+    int rc = st->line_ends && st->scenes ? 0 : -1;
+    if (rc == 0) {
+        rc = fliers_init(&st->drops, &ctx->terminal, n, cfg->movement_easing, FLIER_SCENE_AT_LAUNCH, false);
+    }
+    for (size_t i = 0; i < lines.len && rc == 0; i++) {
+        const CharIdBucket *line = &lines.buckets[i];
+        for (size_t k = 0; k < line->len && rc == 0; k++) {
+            CharId id = line->items[k];
+            const EffectCharacter *ch = &ctx->terminal.arena.items[id];
+            Coord start = pour_start(&ctx->terminal.canvas, cfg->pour_direction, ch->input_coord);
             double speed =
                 rng_uniform(&ctx->rng, cfg->movement_speed_range.start, cfg->movement_speed_range.end);
-            const char *path_id = NULL;
-            if (motion_new_path(&ctx->terminal.arena.items[id].motion, speed, true, cfg->movement_easing, false, 0,
-                                0, false, "", &path_id) != 0) {
-                rc = -1;
-                break;
-            }
-            Path *p = (Path *)om_get(&ctx->terminal.arena.items[id].motion.paths, path_id);
-            Waypoint wp;
-            memset(&wp, 0, sizeof(wp));
-            if (path_new_waypoint(p, input_coord, NULL, 0, "", &wp) != 0) {
-                waypoint_free(&wp);
-                rc = -1;
-                break;
-            }
-            waypoint_free(&wp);
-            engine_activate_path(ctx, self, id, path_id);
-
-            ch = &ctx->terminal.arena.items[id];
-            const char *scene_id =
-                animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease, "", uses_pre);
-            Scene *scene = (Scene *)om_get(&ch->animation.scenes, scene_id);
-
-            ColorPair final_colors;
-            memset(&final_colors, 0, sizeof(final_colors));
-            if (dynamic) {
-                final_colors.has_fg = ch->animation.has_input_fg;
-                final_colors.fg = ch->animation.input_fg_color;
-                final_colors.has_bg = ch->animation.has_input_bg;
-                final_colors.bg = ch->animation.input_bg_color;
-            } else {
-                const Color *cc = coordcolormap_get(&mapping, input_coord);
-                final_colors.has_fg = true;
-                if (cc) {
-                    final_colors.fg = *cc;
-                }
-            }
-
-            const char *symbols[1] = {input_symbol};
-            if (dynamic) {
-                if (final_colors.has_fg || final_colors.has_bg) {
-                    Gradient fg_grad;
-                    Gradient bg_grad;
-                    bool has_fg_grad = false;
-                    bool has_bg_grad = false;
-                    if (final_colors.has_fg) {
-                        Color stops[2] = {cfg->starting_color, final_colors.fg};
-                        if (gradient_with_steps(stops, 2, 10, false, &fg_grad) == 0) {
-                            has_fg_grad = true;
-                        } else {
-                            rc = -1;
-                        }
-                    }
-                    if (rc == 0 && final_colors.has_bg) {
-                        Color stops[2] = {cfg->starting_color, final_colors.bg};
-                        if (gradient_with_steps(stops, 2, 10, false, &bg_grad) == 0) {
-                            has_bg_grad = true;
-                        } else {
-                            rc = -1;
-                        }
-                    }
-                    if (rc == 0 &&
-                        scene_apply_gradient_to_symbols(scene, symbols, 1, cfg->final_gradient_frames,
-                                                        has_fg_grad ? &fg_grad : NULL,
-                                                        has_bg_grad ? &bg_grad : NULL) != 0) {
-                        rc = -1;
-                    }
-                    if (has_fg_grad) {
-                        gradient_free(&fg_grad);
-                    }
-                    if (has_bg_grad) {
-                        gradient_free(&bg_grad);
-                    }
-                } else {
-                    VisualParams vp;
-                    memset(&vp, 0, sizeof(vp));
-                    vp.has_colors = true;
-                    if (scene_add_frame(scene, input_symbol, cfg->final_gradient_frames, &vp) != 0) {
-                        rc = -1;
-                    }
-                }
-            } else {
-                Color stops[2] = {cfg->starting_color, final_colors.fg};
-                Gradient gradient;
-                if (gradient_new(stops, 2, cfg->final_gradient_steps.items, cfg->final_gradient_steps.len, false,
-                                 false, &gradient) != 0) {
-                    rc = -1;
-                } else {
-                    if (scene_apply_gradient_to_symbols(scene, symbols, 1, cfg->final_gradient_frames, &gradient,
-                                                        NULL) != 0) {
-                        rc = -1;
-                    }
-                    gradient_free(&gradient);
-                }
-            }
-            if (rc == 0) {
-                engine_activate_scene(ctx, self, id, scene_id);
-            }
+            FrameRun scene;
+            rc = pour_scene(st, ctx, &mapping, id, &scene);
+            if (rc == 0) rc = fliers_add(&st->drops, id, start, speed, ch->animation.current_visual, scene);
         }
-        if (rc != 0) {
-            break;
-        }
-        pour_push_group(st, group->items, group->len, (gi % 2) != 0);
+        st->line_ends[st->lines_len++] = st->drops.len;
     }
 
-    charidgrouping_free(&groups);
+    charidgrouping_free(&lines);
     coordcolormap_free(&mapping);
     gradient_free(&final_gradient);
-
-    st->gap = 0;
-    pour_load_next(st);
     return rc;
 }
 
 static const char *pour_next_frame(Effect *self, EngineCtx *ctx) {
     Pour *st = self->state;
-    bool pending_remaining = st->pending_head < st->pending_len;
-    size_t current_remaining = st->current.len - st->current_index;
-    if (pending_remaining || !ac_is_empty(&ctx->active_characters) || current_remaining > 0) {
-        if (current_remaining == 0 && pending_remaining) {
-            pour_load_next(st);
+    size_t first = st->lines_head > 1 ? st->line_ends[st->lines_head - 2] : 0;
+    size_t end = st->lines_head ? st->line_ends[st->lines_head - 1] : 0;
+    if (first + st->poured == end) {
+        if (st->lines_head < st->lines_len) {
+            first = end;
+            end = st->line_ends[st->lines_head++];
+            st->poured = 0;
+        } else if (!fliers_busy(&st->drops)) {
+            return NULL;
         }
-        current_remaining = st->current.len - st->current_index;
-        if (current_remaining > 0) {
-            if (st->gap == 0) {
-                for (int64_t i = 0; i < st->config.pour_speed; i++) {
-                    if (st->current_index < st->current.len) {
-                        CharId next = st->current.items[st->current_index++];
-                        terminal_set_character_visibility(&ctx->terminal, next, true);
-                        ac_insert(&ctx->active_characters, next);
-                    }
-                }
-                st->gap = st->config.gap;
-            } else {
-                st->gap -= 1;
-            }
-        }
-        engine_update(ctx, self);
-        return engine_frame(ctx);
     }
-    return NULL;
+    if (first + st->poured < end) {
+        if (st->gap == 0) {
+            // Every other line pours from its far end.
+            bool reverse = st->lines_head % 2 == 0;
+            for (int64_t i = 0; i < st->config.pour_speed && first + st->poured < end; i++) {
+                fliers_launch(&st->drops, reverse ? end - 1 - st->poured : first + st->poured);
+                st->poured++;
+            }
+            st->gap = st->config.gap;
+        } else {
+            st->gap -= 1;
+        }
+    }
+    fliers_tick(&st->drops);
+    return engine_frame(ctx);
 }
 
 static void pour_destroy(Effect *self) {
@@ -349,11 +268,9 @@ static void pour_destroy(Effect *self) {
     if (!st) {
         return;
     }
-    for (size_t i = 0; i < st->pending_len; i++) {
-        free(st->pending[i].items);
-    }
-    free(st->pending);
-    free(st->current.items);
+    fliers_free(&st->drops);
+    framemo_free(st->scenes);
+    free(st->line_ends);
     free(st);
     free(self);
 }

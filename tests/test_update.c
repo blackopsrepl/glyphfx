@@ -11,15 +11,19 @@ typedef struct {
     unsigned callbacks;
 } UpdateProbe;
 
+// A mirrored path's progress lives in its MotionWord until it is asked for.
+static int64_t step_of(EngineCtx *ctx, CharId id, const Path *path) {
+    motion_sync_path(ctx, id);
+    return path->current_step;
+}
+
 static void observe_order(Effect *effect, EngineCtx *ctx, CharId id, const EffectCallback *cb) {
     (void)id;
     (void)cb;
     UpdateProbe *probe = effect->state;
     probe->callbacks++;
-    CHECK_EQ_INT(probe->first->current_step, 2);
-    CHECK_EQ_INT(probe->last->current_step, 1);
-    Motion *first = &ctx->terminal.arena.items[probe->earlier].motion;
-    CHECK(coord_eq(first->previous_coord, first->current_coord));
+    CHECK_EQ_INT(step_of(ctx, probe->earlier, probe->first), 2);
+    CHECK_EQ_INT(step_of(ctx, probe->later, probe->last), 1);
     engine_activate_scene(ctx, effect, probe->later, "later");
     if (probe->recurse) engine_tick(ctx, effect, probe->later);
 }
@@ -80,16 +84,16 @@ static void callback_order(bool recurse) {
     // First tick captures the paths; the next word has idle lanes around the
     // completing scene. The callback must not see the later idle lane advanced.
     engine_update(&ctx, &effect);
-    CHECK_EQ_INT(probe.first->current_step, 1);
-    CHECK_EQ_INT(probe.last->current_step, 1);
+    CHECK_EQ_INT(step_of(&ctx, probe.earlier, probe.first), 1);
+    CHECK_EQ_INT(step_of(&ctx, probe.later, probe.last), 1);
     CHECK(ctx.motion_mirrored[(size_t)probe.earlier >> 6] &
           (UINT64_C(1) << (probe.earlier & 63)));
     engine_update(&ctx, &effect);
     CHECK(ctx.motion_batch.idle & (UINT64_C(1) << (probe.earlier & 63)));
     CHECK(ctx.motion_batch.idle & (UINT64_C(1) << (probe.later & 63)));
     CHECK_EQ_INT(probe.callbacks, 1);
-    CHECK_EQ_INT(probe.first->current_step, 2);
-    CHECK_EQ_INT(probe.last->current_step, recurse ? 3 : 2);
+    CHECK_EQ_INT(step_of(&ctx, probe.earlier, probe.first), 2);
+    CHECK_EQ_INT(step_of(&ctx, probe.later, probe.last), recurse ? 3 : 2);
     Scene *later = animation_active_scene(&ctx.terminal.arena.items[probe.later].animation);
     CHECK(later != NULL);
     CHECK_EQ_INT(later->ticks_elapsed, recurse ? 2 : 1);
@@ -134,7 +138,8 @@ static void compare_scalar_ticks(void) {
             Motion *bm = &batch.terminal.arena.items[batch.terminal.input_characters[i]].motion;
             Motion *sm = &scalar.terminal.arena.items[id].motion;
             CHECK(coord_eq(bm->current_coord, sm->current_coord));
-            CHECK(coord_eq(bm->previous_coord, sm->previous_coord));
+            motion_sync_path(&batch, batch.terminal.input_characters[i]);
+            motion_sync_path(&scalar, id);
             CHECK_EQ_INT(bp[i]->current_step, sp[i]->current_step);
             CHECK(bp[i]->last_distance_reached == sp[i]->last_distance_reached);
             CHECK((bm->active_path != NULL) == (sm->active_path != NULL));

@@ -18,7 +18,7 @@ void link_characters(EngineCtx *ctx, CharId a, CharId b) {
     memmove(grown + pos + 1, grown + pos, (la_len - pos) * sizeof(CharId));
     grown[pos] = b;
     ctx->terminal.arena.items[a].links = grown;
-    ctx->terminal.arena.items[a].links_len = la_len + 1;
+    ctx->terminal.arena.items[a].links_len = (uint32_t)la_len + 1;
 
     CharId *lb = ctx->terminal.arena.items[b].links;
     size_t lb_len = ctx->terminal.arena.items[b].links_len;
@@ -32,14 +32,24 @@ void link_characters(EngineCtx *ctx, CharId a, CharId b) {
     memmove(grown + pos + 1, grown + pos, (lb_len - pos) * sizeof(CharId));
     grown[pos] = a;
     ctx->terminal.arena.items[b].links = grown;
-    ctx->terminal.arena.items[b].links_len = lb_len + 1;
+    ctx->terminal.arena.items[b].links_len = (uint32_t)lb_len + 1;
 }
 
 // neighbors in dict order (north, east, south, west), optional filters.
 static CharId *get_neighbors(const EngineCtx *ctx, CharId id, bool unlinked_only, bool limit_to_text_boundary,
                              size_t *out_len) {
-    EffectCharacter *ch = &ctx->terminal.arena.items[id];
-    CharId raw[4] = {ch->north, ch->east, ch->south, ch->west};
+    const EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    const Terminal *t = &ctx->terminal;
+    Coord at = ch->input_coord;
+    // Only the characters on the map have neighbours, not the added ones.
+    bool mapped = terminal_get_character_by_input_coord(t, at) == id;
+    CharId raw[4] = {CHAR_ID_NONE, CHAR_ID_NONE, CHAR_ID_NONE, CHAR_ID_NONE};
+    if (mapped) {
+        raw[0] = terminal_get_character_by_input_coord(t, coord_new(at.column, at.row + 1));
+        raw[1] = terminal_get_character_by_input_coord(t, coord_new(at.column + 1, at.row));
+        raw[2] = terminal_get_character_by_input_coord(t, coord_new(at.column, at.row - 1));
+        raw[3] = terminal_get_character_by_input_coord(t, coord_new(at.column - 1, at.row));
+    }
     CharId *out = malloc(4 * sizeof(CharId));
     size_t n = 0;
     for (int i = 0; i < 4; i++) {

@@ -66,8 +66,20 @@ VisualHandle visual_make_appearance_symbol(SymbolId symbol, const ColorPair *col
 VisualHandle visual_make_appearance(const char *symbol, const ColorPair *colors, bool bold,
                                     bool no_color, bool xterm_colors);
 
-// The visual's formatted bytes and length, from a handle. Never NULL for a
-// nonzero handle; the bytes are readable for VISUAL_SLACK bytes.
+// A fresh look like `like`, which carries a symbol and truecolor or no colours,
+// with another symbol. Skips the intern tables, so the caller keeps the handle
+// and never asks for the same one twice. Returns 0 as visual_make does.
+VisualHandle visual_with_symbol(VisualHandle like, SymbolId symbol);
+
+// The handle of a look that prints nothing at all, for a character whose look
+// could not be made. In a grid 0 is an empty cell, which prints a space.
+#define VISUAL_NOTHING 1u
+
+// The length of the longest visual made so far.
+uint32_t visual_longest(void);
+
+// The visual's formatted bytes and length, from a handle. The bytes are readable
+// for VISUAL_SLACK bytes; those of handle 0 start with a space.
 static inline const char *visual_bytes(VisualHandle h) {
     extern const char *g_visual_pool;
     return g_visual_pool + (h & VISUAL_OFFSET_MASK);

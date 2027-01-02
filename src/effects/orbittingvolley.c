@@ -11,11 +11,21 @@
 #include "engine/ctx.h"
 #include "engine/events.h"
 #include "engine/motion.h"
+#include "engine/stage.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/geometry.h"
 #include "utils/graphics.h"
 #include "utils/ordmap.h"
+#include "utils/strtab.h"
+
+// A launched character on its way home.
+typedef struct {
+    Glide path;
+    uint32_t cell;
+    uint32_t character_id;
+    VisualHandle look;
+} OvShot;
 
 typedef struct {
     CharId *items;
@@ -41,6 +51,15 @@ typedef struct {
     size_t launchers_cap;
     int64_t delay;
     bool complete;
+    // Text characters only fly home in one look, so unless input colours have a
+    // say they are drawn on a stage and the engine runs just the launchers.
+    bool staged;
+    Stage stage;
+    EaseCurve curve;
+    VisualHandle *looks;   // by arena slot
+    size_t launched;       // from each magazine
+    OvShot *shots;
+    size_t shots_len;
 } OrbittingVolley;
 
 static char *ov_dup(const char *s) {
@@ -186,6 +205,59 @@ static int ov_build_launcher_paths(OrbittingVolley *st, EngineCtx *ctx, CharId i
     return 0;
 }
 
+// Every launcher's next characters; the magazines empty from their first on.
+static void ov_launch_shots(OrbittingVolley *st, EngineCtx *ctx, int64_t count) {
+    size_t from = st->launched;
+    for (size_t k = 0; k < st->launchers_len; k++) {
+        const OvLauncher *launcher = &st->launchers[k];
+        Coord at = ctx->terminal.arena.items[launcher->character].motion.current_coord;
+        for (size_t i = from; i < launcher->magazine.len && (int64_t)(i - from) < count; i++) {
+            CharId id = launcher->magazine.items[i];
+            const EffectCharacter *ch = &ctx->terminal.arena.items[id];
+            OvShot *shot = &st->shots[st->shots_len++];
+            glide_start(&shot->path, &st->curve, st->config.character_movement_speed, at, ch->input_coord);
+            shot->character_id = ch->character_id;
+            shot->look = st->looks[id];
+        }
+    }
+    size_t most = st->launchers[0].magazine.len;  // the first is never the shorter
+    st->launched = (uint64_t)count < most - from ? from + (size_t)count : most;
+}
+
+static void ov_draw(OrbittingVolley *st, EngineCtx *ctx) {
+    Stage *s = &st->stage;
+    stage_begin(s);
+    for (size_t i = 0; i < st->shots_len;) {
+        OvShot *shot = &st->shots[i];
+        if (st->complete) {
+            // The run can end, between two laps of the first launcher, with a
+            // last character still on its way; it stays there.
+            stage_put(s, shot->cell, stage_rank(1, shot->character_id), shot->look);
+            i++;
+            continue;
+        }
+        Spot at = glide_step(&shot->path);
+        uint32_t cell = stage_cell(s, at.column, at.row);
+        if (glide_over(&shot->path)) {
+            uint32_t rank = stage_rank(0, shot->character_id);
+            stage_settle(s, cell, rank, shot->look);
+            stage_put(s, cell, rank, shot->look);
+            *shot = st->shots[--st->shots_len];
+        } else {
+            shot->cell = cell;
+            stage_put(s, cell, stage_rank(1, shot->character_id), shot->look);
+            i++;
+        }
+    }
+    for (size_t k = 0; k < st->launchers_len && !st->complete; k++) {
+        const EffectCharacter *ch = &ctx->terminal.arena.items[st->launchers[k].character];
+        Coord at = ch->motion.current_coord;
+        stage_put(s, stage_cell(s, (int32_t)at.column, (int32_t)at.row), stage_rank(2, ch->character_id),
+                  ch->animation.current_visual);
+    }
+    stage_end(s);
+}
+
 // Launcher.launch.
 static bool ov_launch(OrbittingVolley *st, EngineCtx *ctx, Effect *self, size_t launcher_index, CharId *out) {
     OvLauncher *launcher = &st->launchers[launcher_index];
@@ -282,14 +354,30 @@ static int orbittingvolley_build(Effect *self, EngineCtx *ctx) {
     CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, filter,
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &characters_len);
 
-    st->map_len = ctx->terminal.arena.len;
+    st->staged = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_IGNORE;
+    if (st->staged) {
+        ease_curve_init(&st->curve, cfg->character_easing);
+        st->looks = calloc(ctx->terminal.arena.len + 1, sizeof(VisualHandle));
+        st->shots = malloc((characters_len + 1) * sizeof(OvShot));
+        if (!st->looks || !st->shots) rc = -1;
+        for (size_t i = 0; i < characters_len && rc == 0; i++) {
+            const EffectCharacter *ch = &ctx->terminal.arena.items[characters[i]];
+            const Color *mapped = coordcolormap_get(&final_gradient_coordinate_map, ch->input_coord);
+            Color color;
+            memset(&color, 0, sizeof(color));
+            st->looks[characters[i]] = look_of(&ctx->terminal, strtab_interned_handle(ch->input_symbol),
+                                               mapped ? mapped : &color);
+        }
+    }
+
+    st->map_len = st->staged ? 0 : ctx->terminal.arena.len;
     st->final_colors = calloc(st->map_len ? st->map_len : 1, sizeof(ColorPair));
     st->final_present = calloc(st->map_len ? st->map_len : 1, sizeof(bool));
 
     Easing no_ease;
     memset(&no_ease, 0, sizeof(no_ease));
 
-    for (size_t i = 0; i < characters_len && rc == 0; i++) {
+    for (size_t i = 0; i < characters_len && rc == 0 && !st->staged; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
         Coord input_coord = ch->input_coord;
@@ -408,6 +496,9 @@ static int orbittingvolley_build(Effect *self, EngineCtx *ctx) {
         }
         charidgrouping_free(&grouped);
         st->delay = 0;
+        if (st->staged && stage_init(&st->stage, &ctx->terminal, characters_len + st->launchers_len) != 0) {
+            rc = -1;
+        }
     }
 
     coordcolormap_free(&final_gradient_coordinate_map);
@@ -420,12 +511,12 @@ static const char *orbittingvolley_next_frame(Effect *self, EngineCtx *ctx) {
     OrbittingVolleyConfig *cfg = &st->config;
     bool any_magazine = false;
     for (size_t i = 0; i < st->launchers_len; i++) {
-        if (st->launchers[i].magazine.len > 0) {
+        if (st->launchers[i].magazine.len > st->launched) {
             any_magazine = true;
             break;
         }
     }
-    if (any_magazine || ac_len(&ctx->active_characters) > 1) {
+    if (any_magazine || ac_len(&ctx->active_characters) + st->shots_len > 1) {
         CharId main_character = st->launchers[0].character;
         if (ctx->terminal.arena.items[main_character].motion.active_path == NULL) {
             Path *perimeter = (Path *)om_get(&ctx->terminal.arena.items[main_character].motion.paths, "perimeter");
@@ -457,12 +548,15 @@ static const char *orbittingvolley_next_frame(Effect *self, EngineCtx *ctx) {
             ov_set_launcher_coordinates(st, ctx, 0, child_index);
         }
         if (st->delay == 0) {
-            for (size_t launcher_index = 0; launcher_index < st->launchers_len; launcher_index++) {
-                int64_t characters_to_launch =
-                    (int64_t)((cfg->volley_size * (double)ctx->terminal.input_characters_len) / 4.0);
-                if (characters_to_launch < 1) {
-                    characters_to_launch = 1;
-                }
+            int64_t characters_to_launch =
+                (int64_t)((cfg->volley_size * (double)ctx->terminal.input_characters_len) / 4.0);
+            if (characters_to_launch < 1) {
+                characters_to_launch = 1;
+            }
+            if (st->staged) {
+                ov_launch_shots(st, ctx, characters_to_launch);
+            }
+            for (size_t launcher_index = 0; launcher_index < st->launchers_len && !st->staged; launcher_index++) {
                 for (int64_t k = 0; k < characters_to_launch; k++) {
                     CharId next_char;
                     if (ov_launch(st, ctx, self, launcher_index, &next_char)) {
@@ -475,12 +569,18 @@ static const char *orbittingvolley_next_frame(Effect *self, EngineCtx *ctx) {
             st->delay -= 1;
         }
         engine_update(ctx, self);
+        if (st->staged) {
+            ov_draw(st, ctx);
+        }
         return engine_frame(ctx);
     }
     if (!st->complete) {
         st->complete = true;
         for (size_t launcher_index = 0; launcher_index < st->launchers_len; launcher_index++) {
             terminal_set_character_visibility(&ctx->terminal, st->launchers[launcher_index].character, false);
+        }
+        if (st->staged) {
+            ov_draw(st, ctx);
         }
         return engine_frame(ctx);
     }
@@ -498,6 +598,10 @@ static void orbittingvolley_destroy(Effect *self) {
     free(st->launchers);
     free(st->final_colors);
     free(st->final_present);
+    stage_free(&st->stage);
+    ease_curve_free(&st->curve);
+    free(st->looks);
+    free(st->shots);
     coordcolormap_free(&st->launcher_gradient_coordinate_map);
     free(st);
     free(self);

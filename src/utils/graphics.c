@@ -258,9 +258,7 @@ const Color *gradient_get_color_at_fraction(const Gradient *g, double fraction) 
 
 void coordcolormap_free(CoordColorMap *m) {
     free(m->colors);
-    free(m->order);
     m->colors = NULL;
-    m->order = NULL;
     m->len = 0;
 }
 
@@ -298,8 +296,7 @@ int gradient_build_coordinate_color_mapping(const Gradient *g, int64_t min_row, 
     out->column_major = direction == GRADIENT_HORIZONTAL;
     out->len = out->width * out->height;
     out->colors = malloc(out->len * sizeof(Color));
-    out->order = malloc(out->len * sizeof(Coord));
-    if (!out->colors || !out->order) {
+    if (!out->colors) {
         coordcolormap_free(out);
         return -1;
     }
@@ -316,7 +313,6 @@ int gradient_build_coordinate_color_mapping(const Gradient *g, int64_t min_row, 
                 }
                 for (int64_t column = min_column; column <= max_column; column++) {
                     out->colors[idx] = *color;
-                    out->order[idx] = coord_new(column, row);
                     idx++;
                 }
             }
@@ -331,7 +327,6 @@ int gradient_build_coordinate_color_mapping(const Gradient *g, int64_t min_row, 
                 }
                 for (int64_t row = min_row; row <= max_row; row++) {
                     out->colors[idx] = *color;
-                    out->order[idx] = coord_new(column, row);
                     idx++;
                 }
             }
@@ -351,7 +346,6 @@ int gradient_build_coordinate_color_mapping(const Gradient *g, int64_t min_row, 
                         break;
                     }
                     out->colors[idx] = *color;
-                    out->order[idx] = coord_new(column, row);
                     idx++;
                 }
                 if (rc != 0) {
@@ -359,25 +353,30 @@ int gradient_build_coordinate_color_mapping(const Gradient *g, int64_t min_row, 
                 }
             }
             break;
-        case GRADIENT_DIAGONAL:
-            for (int64_t row = min_row; row <= max_row; row++) {
-                for (int64_t column = min_column; column <= max_column; column++) {
-                    double fraction = (double)(((row - row_offset) * 2) + (column - column_offset)) /
-                                      (double)(((max_row - row_offset) * 2) + (max_column - column_offset));
-                    const Color *color = gradient_get_color_at_fraction(g, fraction);
-                    if (!color) {
-                        rc = -1;
-                        break;
-                    }
-                    out->colors[idx] = *color;
-                    out->order[idx] = coord_new(column, row);
-                    idx++;
-                }
-                if (rc != 0) {
-                    break;
+        case GRADIENT_DIAGONAL: {
+            // A cell's place along the gradient is 2 * row + column, counted
+            // from 1, so each row reads the same run of colours two on.
+            size_t span = (out->height - 1) * 2 + out->width;
+            Color *run = malloc(span * sizeof(Color));
+            if (!run) {
+                rc = -1;
+                break;
+            }
+            double whole = (double)(((max_row - row_offset) * 2) + (max_column - column_offset));
+            for (size_t i = 0; i < span && rc == 0; i++) {
+                const Color *color = gradient_get_color_at_fraction(g, (double)(i + 3) / whole);
+                if (color) {
+                    run[i] = *color;
+                } else {
+                    rc = -1;
                 }
             }
+            for (size_t row = 0; row < out->height && rc == 0; row++) {
+                memcpy(out->colors + row * out->width, run + row * 2, out->width * sizeof(Color));
+            }
+            free(run);
             break;
+        }
     }
     if (rc != 0) {
         coordcolormap_free(out);

@@ -10,25 +10,94 @@
 #include "engine/render_log.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/grid_tree.h"
+#include "engine/group_clock.h"
 #include "engine/motion.h"
 #include "engine/particles.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/graphics.h"
 #include "utils/ordmap.h"
-#include "utils/spanning_tree.h"
+#include "utils/pycompat.h"
+#include "utils/strtab.h"
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 /// Callback id: EventHandler.Callback(lambda c: self._emit_smoke(...)).
 #define CB_EMIT_SMOKE 0u
 /// Callback id: ParticlePool.reclaim_on_event's reclaim closure.
 #define CB_RECLAIM_SMOKE 1u
 
+#define SMOKE_SYMBOLS 6
+#define SMOKE_PARTICLES 2000
+#define SMOKE_LOOKS 10
+#define SMOKE_LOOK_TICKS 10
+#define SMOKE_TICKS (SMOKE_LOOKS * SMOKE_LOOK_TICKS)
+#define SMOKE_WHEEL 128  // frames, a power of two above SMOKE_TICKS
+#define MAX_LIT 4  // characters that can catch fire on one frame
+#define OFF_SCREEN UINT32_MAX
+
+static const char *const smoke_symbols[SMOKE_SYMBOLS] = {".", ",", "'", "`", "#", "*"};
+
+// A character of the painted version, in the order the fire reaches them.
+typedef struct {
+    Coord origin;
+    uint32_t cell;  // in the grid, or OFF_SCREEN
+    const Frame *final;
+} BurnCell;
+
+// A change of look that every burning character goes through at the same age.
+typedef struct {
+    size_t age;  // in frames, 0 on the one it caught fire on
+    size_t look;
+    bool smoke;  // the fire has burned out here
+} BurnChange;
+
+// A frame on which a smoke particle moves to another cell or changes its look.
+typedef struct {
+    uint32_t cell;
+    uint8_t age;
+    uint8_t look;
+} SmokeChange;
+
+// The effect without characters: what a cell shows is the highest particle over
+// it, or else its own text.
+typedef struct {
+    size_t frame;
+    BurnCell *cells;
+    size_t cells_len;
+    size_t *lit;         // by frame: cells lit up to its end
+    size_t lit_frames;
+    GroupRun run;
+    BurnChange *changes;
+    size_t changes_len;
+    size_t life;         // frames a character burns for
+    size_t burned_out;   // the last frame on which one burns, so far
+    const Frame **finals;  // by character
+    VisualHandle *text;  // by cell: the character's look, 0 for none
+    uint16_t *over;      // by cell: 1 + the highest particle there
+    uint16_t *crowd;     // by cell: how many there are
+    VisualHandle smoke_looks[SMOKE_SYMBOLS][SMOKE_LOOKS];
+    uint8_t symbols[SMOKE_PARTICLES];
+    uint16_t available[SMOKE_PARTICLES];  // a stack, as the particle pool's
+    size_t available_len;
+    size_t flying;
+    // Each flying particle waits in the slot of the frame it changes on next.
+    uint16_t due[SMOKE_WHEEL];  // 1 + the first one, 0 for none
+    uint16_t next[SMOKE_PARTICLES];
+    uint8_t at_change[SMOKE_PARTICLES];
+    uint32_t place[SMOKE_PARTICLES];  // the cell, OFF_SCREEN when not flying
+    SmokeChange flights[SMOKE_PARTICLES][SMOKE_TICKS + 1];
+} BurnPaint;
+
 typedef struct {
     BurnConfig config;
+    BurnPaint *paint;  // NULL when the characters play their own scenes
     Color *character_final_color_map;
-    bool *final_present;
     size_t map_len;
-    /// PrimsSimple.char_link_order, consumed FIFO in next_frame.
+    /// The spanning tree's link order, consumed FIFO in next_frame.
     CharId *char_link_order;
     size_t char_link_order_len;
     size_t char_link_order_head;
@@ -199,34 +268,213 @@ static void burn_emit_smoke(Effect *self, EngineCtx *ctx, Coord origin) {
                        burn_on_emit, &emit_ctx);
 }
 
+/// BurnIterator._has_input_colors.
+static bool burn_has_input_colors(EngineCtx *ctx, CharId id) {
+    Animation *anim = &ctx->terminal.arena.items[id].animation;
+    return anim->has_input_fg || anim->has_input_bg;
+}
+
+/// BurnIterator._is_burnable.
+static bool burn_is_burnable(EngineCtx *ctx, CharId id) {
+    const char *symbol = ctx->terminal.arena.items[id].input_symbol;
+    if (strcmp(symbol, " ") != 0) {
+        return true;
+    }
+    return ctx->terminal.config.existing_color_handling != EXISTING_COLOR_IGNORE &&
+           burn_has_input_colors(ctx, id);
+}
+
+/// The particle pool of the characters' version: 2000 choice() draws and an
+/// initializer each.
+static int burn_make_smoke(Burn *st, EngineCtx *ctx) {
+    if (particle_pool_init(&st->smoke_particles, smoke_symbols, SMOKE_SYMBOLS, true, SMOKE_PARTICLES,
+                           coord_new(0, 0)) != 0) {
+        return -1;
+    }
+    st->has_smoke_particles = true;
+    return particle_pool_preallocate(&st->smoke_particles, ctx, SMOKE_PARTICLES, burn_initialize_smoke, st);
+}
+
+static VisualHandle burn_look(const Terminal *t, SymbolId symbol, const Color *fg) {
+    ColorPair colors;
+    memset(&colors, 0, sizeof(colors));
+    colors.has_fg = true;
+    colors.fg = *fg;
+    return visual_make_appearance_symbol(symbol, &colors, false, t->config.no_color, t->config.xterm_colors);
+}
+
+static const char *const burn_char_order[9] = {"'", ".", "▖", "▙", "█", "▜", "▀", "▝", "."};
+
+static Scene *burn_scene(EffectCharacter *ch, const char *name) {
+    const char *id = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease(), name, false);
+    return id ? (Scene *)om_get(&ch->animation.scenes, id) : NULL;
+}
+
+static void burn_free_paint(Burn *st) {
+    BurnPaint *p = st->paint;
+    if (!p) return;
+    free(p->cells);
+    free(p->lit);
+    free(p->changes);
+    free(p->finals);
+    free(p->text);
+    free(p->over);
+    free(p->crowd);
+    free(p);
+    st->paint = NULL;
+}
+
+// The particles' symbols, drawn as the pool draws them, and their looks.
+// Returns 1 when the visual pool is full.
+static int burn_paint_particles(BurnPaint *p, EngineCtx *ctx) {
+    const Terminal *t = &ctx->terminal;
+    Color stops[2];
+    color_from_hex("504F4F", &stops[0]);
+    color_from_hex("C7C7C7", &stops[1]);
+    Gradient fade;
+    if (gradient_with_steps(stops, 2, SMOKE_LOOKS - 1, false, &fade) != 0) return -1;
+    bool resolved = true;
+    for (size_t i = 0; i < SMOKE_PARTICLES; i++) {
+        size_t symbol = rng_choice_index(&ctx->rng, SMOKE_SYMBOLS);
+        p->symbols[i] = (uint8_t)symbol;
+        p->available[i] = (uint16_t)i;
+        p->place[i] = OFF_SCREEN;
+        if (p->smoke_looks[symbol][0]) continue;
+        SymbolId handle = strtab_handle(smoke_symbols[symbol]);
+        resolved = resolved && visual_make_symbol(handle, &(VisualParams){0});
+        for (size_t k = 0; k < SMOKE_LOOKS; k++) {
+            p->smoke_looks[symbol][k] = burn_look(t, handle, &fade.spectrum[k]);
+            resolved = resolved && p->smoke_looks[symbol][k];
+        }
+    }
+    p->available_len = SMOKE_PARTICLES;
+    gradient_free(&fade);
+    return resolved ? 0 : 1;
+}
+
+static int burn_paint_looks(Burn *st, EngineCtx *ctx, const CharId *characters, size_t n, const Gradient *fire) {
+    BurnPaint *p = st->paint;
+    Terminal *t = &ctx->terminal;
+    p->finals = calloc(t->arena.len, sizeof(*p->finals));
+    if (!p->finals) return -1;
+    p->run.chained = true;
+    for (size_t i = 0; i < n; i++) {
+        EffectCharacter *ch = &t->arena.items[characters[i]];
+        // Shown from the start, and read back when the grid is taken.
+        VisualHandle look = burn_look(t, ch->animation.input_symbol, &st->config.starting_color);
+        if (!look) return 1;
+        animation_show_visual(&ch->animation, look);
+        if (!p->run.common) {
+            Scene *burn = burn_scene(ch, "burn");
+            if (!burn || scene_apply_gradient_to_symbols(burn, burn_char_order, 9, 4, fire, NULL) != 0) return -1;
+            p->run.common = burn->all_frames;
+            p->run.common_len = burn->all_frames_len;
+            if (!group_looks_resolved(p->run.common, p->run.common_len)) return 1;
+        }
+        Color final = st->character_final_color_map[characters[i]];
+        const FrameRun *run = framemo_get_run(st->smoke_runs, ch->input_symbol, final);
+        if (!run) {
+            Color ends[2] = {fire->spectrum[fire->len - 1], final};
+            Gradient gradient;
+            if (gradient_with_steps(ends, 2, 8, false, &gradient) != 0) return -1;
+            Scene *scene = burn_scene(ch, "final");
+            int rc = scene ? scene_apply_gradient_to_symbols(scene, &ch->input_symbol, 1, 4, &gradient, NULL) : -1;
+            gradient_free(&gradient);
+            if (rc != 0 || framemo_put(st->smoke_runs, ch->input_symbol, final, scene) != 0) return -1;
+            run = framemo_get_run(st->smoke_runs, ch->input_symbol, final);
+            if (!group_looks_resolved(run->frames, run->len)) return 1;
+            p->run.own = run->frames;
+            p->run.own_len = run->len;
+        }
+        p->finals[characters[i]] = run->frames;
+    }
+    return 0;
+}
+
+// Lists the ages at which a burning character changes.
+static int burn_time_changes(BurnPaint *p) {
+    p->changes = malloc((p->run.common_len + p->run.own_len + 1) * sizeof(BurnChange));
+    if (!p->changes) return -1;
+    GroupClock clock = {0};
+    unsigned what = 0;
+    for (; p->run.common_len && !(what & GROUP_DONE); p->life++) {
+        what = group_clock_tick(&clock, &p->run);
+        if (what & GROUP_SHOW) {
+            p->changes[p->changes_len++] = (BurnChange){p->life, clock.shown - 1, (what & GROUP_TURN) != 0};
+        }
+    }
+    return 0;
+}
+
+// Takes the grid, draws the text and lines the cells up in link order.
+static int burn_take_grid(BurnPaint *p, EngineCtx *ctx, const CharId *order, size_t len) {
+    Terminal *t = &ctx->terminal;
+    terminal_take_grid(t);
+    size_t grid = t->cache_width * t->cache_height;
+    p->text = calloc(grid + 1, sizeof(VisualHandle));
+    p->over = calloc(grid + 1, sizeof(uint16_t));
+    p->cells = calloc(len, sizeof(BurnCell));
+    p->crowd = calloc(grid + 1, sizeof(uint16_t));
+    p->lit = calloc(len + 1, sizeof(size_t));  // a frame lights one at least, or skips one
+    if (!p->text || !p->over || !p->crowd || !p->cells || !p->lit) return -1;
+    size_t row;
+    size_t column;
+    for (size_t i = 0; i < t->input_characters_len; i++) {
+        const EffectCharacter *ch = &t->arena.items[t->input_characters[i]];
+        if (terminal_cell_at(t, ch->input_coord, &row, &column)) {
+            p->text[row * t->cache_width + column] = ch->animation.current_visual;
+            terminal_paint(t, row, column, ch->animation.current_visual);
+        }
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (!burn_is_burnable(ctx, order[i])) continue;
+        Coord origin = t->arena.items[order[i]].input_coord;
+        bool seen = terminal_cell_at(t, origin, &row, &column);
+        p->cells[i] = (BurnCell){origin, seen ? (uint32_t)(row * t->cache_width + column) : OFF_SCREEN,
+                                 p->finals[order[i]]};
+    }
+    return 0;
+}
+
+// Prepares the version without characters. Returns 1 when the characters have
+// to play their own scenes after all; the generator is then where it was.
+static int burn_build_paint(Burn *st, EngineCtx *ctx, Coord start, const CharId *characters, size_t n,
+                            const Gradient *fire) {
+    const Terminal *t = &ctx->terminal;
+    if (t->config.existing_color_handling == EXISTING_COLOR_DYNAMIC) return 1;
+    // A character's own input colours override the looks it is given.
+    for (size_t i = 0; i < n && t->config.existing_color_handling == EXISTING_COLOR_ALWAYS; i++) {
+        if (t->arena.items[characters[i]].uses_input_preexisting_colors) return 1;
+    }
+    Rng before = ctx->rng;
+    st->paint = calloc(1, sizeof(BurnPaint));
+    if (!st->paint) return -1;
+    int rc = burn_paint_particles(st->paint, ctx);
+    if (rc == 0) rc = burn_paint_looks(st, ctx, characters, n, fire);
+    if (rc == 0) rc = grid_tree_link_order(ctx, start, &st->char_link_order, &st->char_link_order_len);
+    if (rc == 0) rc = burn_time_changes(st->paint);
+    if (rc == 0) rc = burn_take_grid(st->paint, ctx, st->char_link_order, st->char_link_order_len);
+    if (rc == 1) {
+        // The visual pool is full: a character then keeps its previous look.
+        burn_free_paint(st);
+        framemo_free(st->smoke_runs);
+        st->smoke_runs = framemo_new();
+        ctx->rng = before;
+    }
+    return rc;
+}
+
 static int burn_build(Effect *self, EngineCtx *ctx) {
     Burn *st = self->state;
     BurnConfig *cfg = &st->config;
 
     // BurnIterator.__init__ order: PrimsSimple (random starting coord), then
     // the pool preallocation (2000 choice() draws + initializer each).
-    PrimsSimple algo;
-    if (prims_simple_new(&algo, ctx, false, CHAR_ID_NONE, true) != 0) {
-        return -1;
-    }
-    static const char *smoke_symbols[6] = {".", ",", "'", "`", "#", "*"};
-    if (particle_pool_init(&st->smoke_particles, smoke_symbols, 6, true, 2000, coord_new(0, 0)) != 0) {
-        prims_simple_free(&algo);
-        return -1;
-    }
-    st->has_smoke_particles = true;
-    if (particle_pool_preallocate(&st->smoke_particles, ctx, 2000, burn_initialize_smoke, st) != 0) {
-        prims_simple_free(&algo);
-        return -1;
-    }
-
-    static const char *burn_char_order[9] = {"'", ".", "▖", "▙", "█", "▜", "▀", "▝", "."};
-
+    Coord start = canvas_random_coord(&ctx->terminal.canvas, &ctx->rng, false, true);
     Gradient final_gradient;
     if (gradient_new(cfg->final_gradient_stops.items, cfg->final_gradient_stops.len,
                      cfg->final_gradient_steps.items, cfg->final_gradient_steps.len, false, false,
                      &final_gradient) != 0) {
-        prims_simple_free(&algo);
         return -1;
     }
     CoordColorMap final_gradient_mapping;
@@ -235,7 +483,6 @@ static int burn_build(Effect *self, EngineCtx *ctx) {
                                                 ctx->terminal.canvas.text_right,
                                                 cfg->final_gradient_direction, &final_gradient_mapping) != 0) {
         gradient_free(&final_gradient);
-        prims_simple_free(&algo);
         return -1;
     }
 
@@ -245,36 +492,33 @@ static int burn_build(Effect *self, EngineCtx *ctx) {
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &chars_len);
     st->map_len = ctx->terminal.arena.len;
     st->character_final_color_map = calloc(st->map_len ? st->map_len : 1, sizeof(Color));
-    st->final_present = calloc(st->map_len ? st->map_len : 1, sizeof(bool));
     for (size_t i = 0; i < chars_len; i++) {
         CharId id = characters[i];
         Coord coord = ctx->terminal.arena.items[id].input_coord;
         const Color *mapped = coordcolormap_get(&final_gradient_mapping, coord);
         if ((size_t)id < st->map_len && mapped) {
             st->character_final_color_map[id] = *mapped;
-            st->final_present[id] = true;
         }
     }
-    free(characters);
 
     Gradient fire_gradient;
     if (gradient_with_steps(cfg->burn_colors.items, cfg->burn_colors.len, 10, false, &fire_gradient) != 0) {
+        free(characters);
         coordcolormap_free(&final_gradient_mapping);
         gradient_free(&final_gradient);
-        prims_simple_free(&algo);
         return -1;
     }
 
-    while (!algo.complete) {
-        prims_simple_step(&algo, ctx);
+    int rc = burn_build_paint(st, ctx, start, characters, chars_len, &fire_gradient);
+    bool painted = rc != 1;
+    if (!painted) {
+        rc = burn_make_smoke(st, ctx);
+        if (rc == 0) rc = grid_tree_link_order(ctx, start, &st->char_link_order, &st->char_link_order_len);
     }
 
     bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
-    characters = terminal_get_characters(&ctx->terminal, &ctx->rng, filter, CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT,
-                                         &chars_len);
     Easing ease = no_ease();
-    int rc = 0;
-    for (size_t i = 0; i < chars_len && rc == 0; i++) {
+    for (size_t i = 0; i < chars_len && rc == 0 && !painted; i++) {
         CharId id = characters[i];
         terminal_set_character_visibility(&ctx->terminal, id, true);
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
@@ -402,36 +646,208 @@ static int burn_build(Effect *self, EngineCtx *ctx) {
     coordcolormap_free(&final_gradient_mapping);
     gradient_free(&final_gradient);
 
-    if (rc != 0) {
-        prims_simple_free(&algo);
-        return -1;
-    }
-    st->char_link_order = algo.char_link_order;
-    st->char_link_order_len = algo.char_link_order_len;
-    st->char_link_order_head = 0;
-    algo.char_link_order = NULL;
-    prims_simple_free(&algo);
-    return 0;
+    return rc;
 }
 
-/// BurnIterator._has_input_colors.
-static bool burn_has_input_colors(EngineCtx *ctx, CharId id) {
-    Animation *anim = &ctx->terminal.arena.items[id].animation;
-    return anim->has_input_fg || anim->has_input_bg;
+static inline void burn_show(Terminal *t, uint32_t cell, VisualHandle look) {
+    if (t->cell_visual[cell] != look) {
+        uint32_t width = (uint32_t)t->cache_width;
+        terminal_paint(t, cell / width, cell % width, look);
+    }
 }
 
-/// BurnIterator._is_burnable.
-static bool burn_is_burnable(EngineCtx *ctx, CharId id) {
-    const char *symbol = ctx->terminal.arena.items[id].input_symbol;
-    if (strcmp(symbol, " ") != 0) {
-        return true;
+// The cells of ticks 1 to n of an engine path of speed 0.5 and `steps` steps.
+static void burn_trace(Coord from, Coord to, double distance, int64_t steps, int n, int32_t *columns, int32_t *rows) {
+    int k = 1;
+#if defined(__SSE2__)
+    // Two ticks at a time: path_step and find_coord_on_line, which round half
+    // to even as this conversion does.
+    const __m128d one = _mm_set1_pd(1.0);
+    const __m128d total = _mm_set1_pd(distance);
+    const __m128d count = _mm_set1_pd((double)steps);
+    const __m128d x0 = _mm_set1_pd((double)from.column);
+    const __m128d y0 = _mm_set1_pd((double)from.row);
+    const __m128d x1 = _mm_set1_pd((double)to.column);
+    const __m128d y1 = _mm_set1_pd((double)to.row);
+    for (; k + 1 <= n; k += 2) {
+        __m128d ratio = _mm_div_pd(_mm_set_pd((double)(k + 1), (double)k), count);
+        __m128d t = _mm_min_pd(_mm_div_pd(_mm_mul_pd(ratio, total), total), one);
+        __m128d rest = _mm_sub_pd(one, t);
+        __m128d x = _mm_add_pd(_mm_mul_pd(rest, x0), _mm_mul_pd(t, x1));
+        __m128d y = _mm_add_pd(_mm_mul_pd(rest, y0), _mm_mul_pd(t, y1));
+        _mm_storel_epi64((__m128i *)(void *)(columns + k), _mm_cvtpd_epi32(x));
+        _mm_storel_epi64((__m128i *)(void *)(rows + k), _mm_cvtpd_epi32(y));
     }
-    return ctx->terminal.config.existing_color_handling != EXISTING_COLOR_IGNORE &&
-           burn_has_input_colors(ctx, id);
+#endif
+    for (; k <= n; k++) {
+        double t = (double)k / (double)steps * distance / distance;
+        Coord at = find_coord_on_line(from, to, t < 1.0 ? t : 1.0);
+        columns[k] = (int32_t)at.column;
+        rows[k] = (int32_t)at.row;
+    }
 }
+
+// Lists the frames on which a particle sent from one place to another changes.
+static void burn_plan_flight(const Terminal *t, SmokeChange *flight, Coord from, Coord to) {
+    double distance = find_length_of_line(from, to, true);
+    int64_t steps = py_round_half_even(distance / 0.5);
+    int32_t columns[SMOKE_TICKS];
+    int32_t rows[SMOKE_TICKS];
+    columns[0] = (int32_t)from.column;
+    rows[0] = (int32_t)from.row;
+    int n = steps < SMOKE_TICKS - 1 ? (int)steps : SMOKE_TICKS - 1;
+    burn_trace(from, to, distance, steps, n, columns, rows);
+    uint32_t cell = OFF_SCREEN;
+    size_t len = 0;
+    for (int age = 0; age < SMOKE_TICKS; age++) {
+        bool moved = age == 0 || (age <= n && (columns[age] != columns[age - 1] || rows[age] != rows[age - 1]));
+        // It shows its first look when it appears and for that look's ten ticks.
+        bool turned = age > 1 && (age - 1) % SMOKE_LOOK_TICKS == 0;
+        if (!moved && !turned) continue;
+        if (moved) {
+            size_t row;
+            size_t column;
+            bool seen = terminal_cell_at(t, coord_new(columns[age], rows[age]), &row, &column);
+            cell = seen ? (uint32_t)(row * t->cache_width + column) : OFF_SCREEN;
+        }
+        flight[len++] = (SmokeChange){cell, (uint8_t)age, (uint8_t)(age ? (age - 1) / SMOKE_LOOK_TICKS : 0)};
+    }
+    flight[len] = (SmokeChange){OFF_SCREEN, SMOKE_TICKS, 0};
+}
+
+static void burn_wait(BurnPaint *p, size_t id, size_t frames) {
+    uint16_t *slot = &p->due[(p->frame + frames) % SMOKE_WHEEL];
+    p->next[id] = *slot;
+    *slot = (uint16_t)(id + 1);
+}
+
+static void burn_send_smoke(Burn *st, EngineCtx *ctx, Coord origin) {
+    BurnPaint *p = st->paint;
+    if (rng_random(&ctx->rng) > st->config.smoke_chance || !p->available_len) {
+        return;
+    }
+    size_t id = p->available[--p->available_len];
+    int64_t column = rng_randint(&ctx->rng, origin.column - 4, origin.column + 4);
+    burn_plan_flight(&ctx->terminal, p->flights[id], origin, coord_new(column, ctx->terminal.canvas.top + 1));
+    p->at_change[id] = UINT8_MAX;  // its first change comes this frame
+    p->flying++;
+    burn_wait(p, id, 0);
+}
+
+static void burn_move_smoke(BurnPaint *p, size_t id, uint32_t to) {
+    uint32_t from = p->place[id];
+    p->place[id] = to;
+    if (from != OFF_SCREEN) {
+        p->crowd[from]--;
+        if (p->over[from] == id + 1) {
+            size_t below = p->crowd[from] ? id : 0;
+            while (below && p->place[below - 1] != from) below--;
+            p->over[from] = (uint16_t)below;
+        }
+    }
+    if (to != OFF_SCREEN) {
+        p->crowd[to]++;
+        if (p->over[to] <= id) p->over[to] = (uint16_t)(id + 1);
+    }
+}
+
+// What a cell shows once every particle is in its place.
+static void burn_show_cell(const BurnPaint *p, Terminal *t, uint32_t cell) {
+    if (cell == OFF_SCREEN) return;
+    VisualHandle look = p->text[cell];
+    if (p->over[cell]) {
+        size_t id = p->over[cell] - 1u;
+        look = p->smoke_looks[p->symbols[id]][p->flights[id][p->at_change[id]].look];
+    }
+    burn_show(t, cell, look);
+}
+
+static void burn_drift(BurnPaint *p, Terminal *t) {
+    uint32_t touched[2 * SMOKE_PARTICLES];
+    size_t touched_len = 0;
+    uint16_t ended[MAX_LIT];
+    size_t ended_len = 0;
+    uint16_t *slot = &p->due[p->frame % SMOKE_WHEEL];
+    size_t first = *slot;
+    *slot = 0;
+    while (first) {
+        size_t id = first - 1;
+        first = p->next[id];
+        const SmokeChange *now = &p->flights[id][++p->at_change[id]];
+        if (now->cell != p->place[id]) {
+            touched[touched_len++] = p->place[id];
+            burn_move_smoke(p, id, now->cell);
+        }
+        touched[touched_len++] = now->cell;
+        if (now->age < SMOKE_TICKS) {
+            burn_wait(p, id, (size_t)(now[1].age - now->age));
+            continue;
+        }
+        // Particles that end together go back in id order.
+        size_t k = ended_len++;
+        for (; k && ended[k - 1] > id; k--) ended[k] = ended[k - 1];
+        ended[k] = (uint16_t)id;
+    }
+    for (size_t k = 0; k < touched_len; k++) burn_show_cell(p, t, touched[k]);
+    for (size_t k = 0; k < ended_len; k++) p->available[p->available_len++] = ended[k];
+    p->flying -= ended_len;
+}
+
+static const char *burn_next_painted(Burn *st, EngineCtx *ctx) {
+    BurnPaint *p = st->paint;
+    Terminal *t = &ctx->terminal;
+    bool spreading = st->char_link_order_head < st->char_link_order_len;
+    if (!spreading && p->frame >= p->burned_out && !p->flying) {
+        return NULL;
+    }
+    p->frame++;
+    int64_t draws = rng_randint(&ctx->rng, 2, MAX_LIT);
+    size_t first = p->cells_len;
+    CharId lit[MAX_LIT];
+    for (; draws > 0 && st->char_link_order_head < st->char_link_order_len; draws--) {
+        size_t next = st->char_link_order_head++;
+        if (!p->cells[next].final) continue;
+        // The engine visits the characters of a frame by id. The fire has passed
+        // this far, so the list is packed in place.
+        CharId id = st->char_link_order[next];
+        BurnCell cell = p->cells[next];
+        size_t k = p->cells_len++ - first;
+        for (; k && lit[k - 1] > id; k--) {
+            lit[k] = lit[k - 1];
+            p->cells[first + k] = p->cells[first + k - 1];
+        }
+        lit[k] = id;
+        p->cells[first + k] = cell;
+    }
+    if (spreading) p->lit[++p->lit_frames] = p->cells_len;
+    if (p->cells_len > first) p->burned_out = p->frame + p->life - 1;
+    for (size_t c = 0; c < p->changes_len; c++) {
+        const BurnChange change = p->changes[c];
+        if (change.age >= p->frame) break;
+        size_t lit_on = p->frame - change.age;
+        if (lit_on > p->lit_frames) continue;
+        for (size_t i = p->lit[lit_on - 1]; i < p->lit[lit_on]; i++) {
+            const BurnCell *cell = &p->cells[i];
+            if (cell->cell != OFF_SCREEN) {
+                VisualHandle look = change.look < p->run.common_len
+                                        ? p->run.common[change.look].visual
+                                        : cell->final[change.look - p->run.common_len].visual;
+                p->text[cell->cell] = look;
+                if (!p->over[cell->cell]) burn_show(t, cell->cell, look);
+            }
+            if (change.smoke) burn_send_smoke(st, ctx, cell->origin);
+        }
+    }
+    burn_drift(p, t);
+    return engine_frame(ctx);
+}
+
 
 static const char *burn_next_frame(Effect *self, EngineCtx *ctx) {
     Burn *st = self->state;
+    if (st->paint) {
+        return burn_next_painted(st, ctx);
+    }
     bool has_pending = st->char_link_order_head < st->char_link_order_len;
     if (has_pending || !ac_is_empty(&ctx->active_characters)) {
         int64_t draws = rng_randint(&ctx->rng, 2, 4);
@@ -469,9 +885,9 @@ static void burn_destroy(Effect *self) {
     if (st->has_smoke_particles) {
         particle_pool_free(&st->smoke_particles);
     }
+    burn_free_paint(st);
     framemo_free(st->smoke_runs);
     free(st->character_final_color_map);
-    free(st->final_present);
     free(st->char_link_order);
     free(st);
     free(self);

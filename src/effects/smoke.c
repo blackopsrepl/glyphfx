@@ -10,20 +10,39 @@
 #include "engine/animation.h"
 #include "engine/canvas.h"
 #include "engine/ctx.h"
+#include "engine/grid_tree.h"
+#include "engine/group_clock.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/graphics.h"
 #include "utils/ordmap.h"
-#include "utils/spanning_tree.h"
 #include "utils/strtab.h"
 
 typedef struct {
+    uint32_t row;
+    uint32_t column;
+    const Frame *paint;
+} SmokeCell;
+
+// The layers of the tree that start on one frame.
+typedef struct {
+    size_t first;
+    size_t end;
+    GroupClock clock;
+} SmokeGroup;
+
+typedef struct {
     SmokeConfig config;
-    ColorPair *character_final_color_map;
-    bool *final_present;
-    size_t map_len;
-    BreadthFirst fill_alg;
-    bool has_fill_alg;
+    TreeLayers layers;  // the smoke spreads one layer a frame
+    size_t frames;
+    // Every character plays the same smoke and then a paint scene with the same
+    // timing: one clock a layer, and the cells are painted without characters.
+    bool shared;
+    SmokeCell *cells;   // the visible ones, in layer order
+    SmokeGroup *groups;
+    size_t groups_len;
+    size_t groups_done;
+    GroupRun run;
     Scene *smoke_template;  // borrowed: first shareable smoke scene
     FrameMemo *paint_runs;
 } Smoke;
@@ -102,32 +121,123 @@ void smoke_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
+// A character's own colours: every final gradient stop, then its final colour.
+static int smoke_paint_frames(const Smoke *st, Scene *scene, const char *symbol, Color final_fg) {
+    const ColorList *stops = &st->config.final_gradient_stops;
+    Color *paint_stops = malloc((stops->len + 1) * sizeof(Color));
+    if (!paint_stops) return -1;
+    if (stops->len) memcpy(paint_stops, stops->items, stops->len * sizeof(Color));
+    paint_stops[stops->len] = final_fg;
+    Gradient gradient;
+    int rc = gradient_with_steps(paint_stops, stops->len + 1, 5, false, &gradient);
+    if (rc == 0) {
+        rc = scene_apply_gradient_to_symbols(scene, &symbol, 1, 5, &gradient, NULL);
+        gradient_free(&gradient);
+    }
+    free(paint_stops);
+    return rc;
+}
+
+static Scene *smoke_scene(EffectCharacter *ch, const char *name) {
+    const char *id = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease(), name, false);
+    return id ? (Scene *)om_get(&ch->animation.scenes, id) : NULL;
+}
+
+// Resolves every look and takes the grid. Returns 1, with the grid untouched,
+// when the characters have to play their own scenes after all.
+static int smoke_build_shared(Smoke *st, EngineCtx *ctx, const CharId *characters, size_t n,
+                              const CoordColorMap *mapping, const Gradient *smoke_gradient) {
+    const SmokeConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
+    if (t->config.existing_color_handling == EXISTING_COLOR_DYNAMIC) return 1;
+    // A character's own input colours override the looks it is given.
+    for (size_t i = 0; i < n && t->config.existing_color_handling == EXISTING_COLOR_ALWAYS; i++) {
+        if (t->arena.items[characters[i]].uses_input_preexisting_colors) return 1;
+    }
+    size_t reached = st->layers.ends[st->layers.layers - 1];
+    const Frame **paint = calloc(t->arena.len + 1, sizeof(*paint));
+    VisualHandle *base = malloc((n + 1) * sizeof(VisualHandle));
+    st->cells = calloc(reached, sizeof(SmokeCell));
+    st->groups = calloc(st->layers.layers, sizeof(SmokeGroup));
+    int rc = paint && base && st->cells && st->groups ? 0 : -1;
+    st->run.chained = true;
+    ColorPair start;
+    memset(&start, 0, sizeof(start));
+    start.has_fg = true;
+    start.fg = cfg->starting_color;
+    Color black;
+    color_from_hex("000000", &black);
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        EffectCharacter *ch = &t->arena.items[characters[i]];
+        const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+        Color final = mapped ? *mapped : black;
+        const FrameRun *run = framemo_get_run(st->paint_runs, ch->input_symbol, final);
+        if (!run) {
+            Scene *scene = smoke_scene(ch, "paint");
+            if (!scene || smoke_paint_frames(st, scene, ch->input_symbol, final) != 0 ||
+                framemo_put(st->paint_runs, ch->input_symbol, final, scene) != 0) {
+                rc = -1;
+                break;
+            }
+            run = framemo_get_run(st->paint_runs, ch->input_symbol, final);
+            if (!group_looks_resolved(run->frames, run->len)) rc = 1;
+        }
+        paint[characters[i]] = run->frames;
+        if (!st->run.common) {
+            Scene *scene = smoke_scene(ch, "smoke");
+            if (!scene || scene_apply_gradient_to_symbols(scene, (const char *const *)cfg->smoke_symbols.items,
+                                                          cfg->smoke_symbols.len, 3, smoke_gradient, NULL) != 0) {
+                rc = -1;
+                break;
+            }
+            st->run.common = scene->all_frames;
+            st->run.common_len = scene->all_frames_len;
+            st->run.own = run->frames;
+            st->run.own_len = run->len;
+            if (!group_looks_resolved(st->run.common, st->run.common_len)) rc = 1;
+        }
+        base[i] = visual_make_appearance_symbol(ch->animation.input_symbol, &start, false, t->config.no_color,
+                                                t->config.xterm_colors);
+        if (!base[i]) rc = 1;
+    }
+    if (rc == 0) {
+        terminal_take_grid(t);
+        size_t row;
+        size_t column;
+        for (size_t i = 0; i < n; i++) {
+            if (terminal_cell_at(t, t->arena.items[characters[i]].input_coord, &row, &column)) {
+                terminal_paint(t, row, column, base[i]);
+            }
+        }
+        for (size_t i = 0; i < reached; i++) {
+            CharId id = st->layers.chars[i];
+            if (terminal_cell_at(t, t->arena.items[id].input_coord, &row, &column)) {
+                st->cells[i] = (SmokeCell){(uint32_t)row, (uint32_t)column, paint[id]};
+            }
+        }
+        st->shared = true;
+    }
+    free(paint);
+    free(base);
+    return rc;
+}
+
 static int smoke_build(Effect *self, EngineCtx *ctx) {
     Smoke *st = self->state;
     SmokeConfig *cfg = &st->config;
 
     // SmokeIterator.__init__ order: PrimsWeighted (random starting coord +
-    // per-character weights), then the BreadthFirst starting character.
-    bool limit_to_text_boundary = !cfg->use_whole_canvas;
-    PrimsWeighted gen_alg;
-    if (prims_weighted_new(&gen_alg, ctx, false, CHAR_ID_NONE, limit_to_text_boundary) != 0) {
+    // per-character weights), then the BreadthFirst starting character. Nothing
+    // else draws before the tree is grown, so it is grown here.
+    if (grid_tree_weighted_layers(ctx, !cfg->use_whole_canvas, &st->layers) != 0) {
         return -1;
     }
-    Coord fill_start_coord = canvas_random_coord(&ctx->terminal.canvas, &ctx->rng, false, limit_to_text_boundary);
-    CharId fill_start_char = terminal_get_character_by_input_coord(&ctx->terminal, fill_start_coord);
-    bool has_start = fill_start_char != CHAR_ID_NONE;
-    if (breadth_first_new(&st->fill_alg, ctx, has_start, fill_start_char, limit_to_text_boundary) != 0) {
-        prims_weighted_free(&gen_alg);
-        return -1;
-    }
-    st->has_fill_alg = true;
 
     // SmokeIterator.build()
     Gradient final_gradient;
     if (gradient_new(cfg->final_gradient_stops.items, cfg->final_gradient_stops.len,
                      cfg->final_gradient_steps.items, cfg->final_gradient_steps.len, false, false,
                      &final_gradient) != 0) {
-        prims_weighted_free(&gen_alg);
         return -1;
     }
     CoordColorMap final_gradient_mapping;
@@ -136,7 +246,6 @@ static int smoke_build(Effect *self, EngineCtx *ctx) {
                                                 ctx->terminal.canvas.text_right,
                                                 cfg->final_gradient_direction, &final_gradient_mapping) != 0) {
         gradient_free(&final_gradient);
-        prims_weighted_free(&gen_alg);
         return -1;
     }
     Color blk;
@@ -158,7 +267,6 @@ static int smoke_build(Effect *self, EngineCtx *ctx) {
         free(smoke_colors);
         coordcolormap_free(&final_gradient_mapping);
         gradient_free(&final_gradient);
-        prims_weighted_free(&gen_alg);
         return -1;
     }
     free(smoke_colors);
@@ -170,13 +278,12 @@ static int smoke_build(Effect *self, EngineCtx *ctx) {
     size_t chars_len = 0;
     CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, filter,
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &chars_len);
-    st->map_len = ctx->terminal.arena.len;
-    st->character_final_color_map = calloc(st->map_len ? st->map_len : 1, sizeof(ColorPair));
-    st->final_present = calloc(st->map_len ? st->map_len : 1, sizeof(bool));
     Easing ease = no_ease();
 
-    int rc = 0;
-    for (size_t i = 0; i < chars_len && rc == 0; i++) {
+    int rc = smoke_build_shared(st, ctx, characters, chars_len, &final_gradient_mapping, &smoke_gradient);
+    bool shared = rc != 1;
+    if (!shared) rc = 0;
+    for (size_t i = 0; i < chars_len && rc == 0 && !shared; i++) {
         CharId id = characters[i];
         terminal_set_character_visibility(&ctx->terminal, id, true);
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
@@ -206,12 +313,7 @@ static int smoke_build(Effect *self, EngineCtx *ctx) {
             base_colors.has_fg = true;
             base_colors.fg = cfg->starting_color;
         }
-        if ((size_t)id < st->map_len) {
-            st->character_final_color_map[id] = map_colors;
-            st->final_present[id] = true;
-        }
 
-        const char *paint_chars[1] = {input_symbol};
         const char *paint_scn = animation_new_scene(&ctx->terminal.arena.items[id].animation, false, false,
                                                     SYNC_DISTANCE, false, ease, "paint", uses_pre);
         if (dynamic) {
@@ -235,25 +337,10 @@ static int smoke_build(Effect *self, EngineCtx *ctx) {
                     rc = -1;
                 }
             } else if (scene) {
-                size_t paint_len = cfg->final_gradient_stops.len + 1;
-                Color *paint_stops = malloc((paint_len ? paint_len : 1) * sizeof(Color));
-                size_t pi = 0;
-                for (size_t j = 0; j < cfg->final_gradient_stops.len; j++) {
-                    paint_stops[pi++] = cfg->final_gradient_stops.items[j];
+                rc = smoke_paint_frames(st, scene, input_symbol, final_fg);
+                if (rc == 0 && shareable) {
+                    rc = framemo_put(st->paint_runs, input_symbol, final_fg, scene);
                 }
-                paint_stops[pi++] = final_fg;
-                Gradient paint_gradient;
-                if (gradient_with_steps(paint_stops, paint_len, 5, false, &paint_gradient) != 0) {
-                    rc = -1;
-                } else {
-                    if (scene_apply_gradient_to_symbols(scene, paint_chars, 1, 5, &paint_gradient, NULL) != 0) {
-                        rc = -1;
-                    } else if (shareable && framemo_put(st->paint_runs, input_symbol, final_fg, scene) != 0) {
-                        rc = -1;
-                    }
-                    gradient_free(&paint_gradient);
-                }
-                free(paint_stops);
             } else {
                 rc = -1;
             }
@@ -321,33 +408,67 @@ static int smoke_build(Effect *self, EngineCtx *ctx) {
     }
     free(characters);
 
-    while (!gen_alg.complete) {
-        prims_weighted_step(&gen_alg, ctx);
-    }
-
-    // trigger effects on starting char since it will not be 'explored'
-    CharId starting_char = st->fill_alg.starting_char;
-    engine_activate_scene(ctx, self, starting_char, "smoke");
-    ac_insert(&ctx->active_characters, starting_char);
-
     gradient_free(&smoke_gradient);
     coordcolormap_free(&final_gradient_mapping);
     gradient_free(&final_gradient);
-    prims_weighted_free(&gen_alg);
     return rc;
+}
+
+// The layers that start on this frame: the first brings the starting character
+// along, which the walk never reaches.
+static size_t smoke_starting(const Smoke *st, size_t *first) {
+    size_t layer = st->frames;
+    size_t last = st->layers.layers - 1;
+    *first = layer > 1 && layer <= last ? st->layers.ends[layer - 1] : 0;
+    if (layer == 1) return st->layers.ends[last ? 1 : 0];
+    return layer <= last ? st->layers.ends[layer] : *first;
+}
+
+// The walk ends on the step after the one that found nothing new.
+static bool smoke_spreading(const Smoke *st) {
+    return st->frames < st->layers.layers + 1;
+}
+
+static const char *smoke_next_shared(Smoke *st, EngineCtx *ctx) {
+    if (!smoke_spreading(st) && st->groups_done == st->groups_len) {
+        return NULL;
+    }
+    st->frames++;
+    Terminal *t = &ctx->terminal;
+    size_t first;
+    size_t end = smoke_starting(st, &first);
+    if (end > first) {
+        st->groups[st->groups_len++] = (SmokeGroup){.first = first, .end = end};
+    }
+    for (size_t g = st->groups_done; g < st->groups_len; g++) {
+        SmokeGroup *group = &st->groups[g];
+        unsigned what = group_clock_tick(&group->clock, &st->run);
+        if (what & GROUP_SHOW) {
+            const SmokeCell *last = st->cells + group->end;
+            for (const SmokeCell *cell = st->cells + group->first; cell < last; cell++) {
+                if (cell->paint) {
+                    terminal_paint(t, cell->row, cell->column, group_clock_look(&group->clock, &st->run, cell->paint));
+                }
+            }
+        }
+        // They all take equally long, so they end in the order they started.
+        if (what & GROUP_DONE) st->groups_done++;
+    }
+    return engine_frame(ctx);
 }
 
 static const char *smoke_next_frame(Effect *self, EngineCtx *ctx) {
     Smoke *st = self->state;
-    BreadthFirst *fill_alg = &st->fill_alg;
-    if (!fill_alg->complete || !ac_is_empty(&ctx->active_characters)) {
-        if (!fill_alg->complete) {
-            breadth_first_step(fill_alg, ctx);
-            for (size_t i = 0; i < fill_alg->explored_last_step_len; i++) {
-                CharId id = fill_alg->explored_last_step[i];
-                engine_activate_scene(ctx, self, id, "smoke");
-                ac_insert(&ctx->active_characters, id);
-            }
+    if (st->shared) {
+        return smoke_next_shared(st, ctx);
+    }
+    if (smoke_spreading(st) || !ac_is_empty(&ctx->active_characters)) {
+        st->frames++;
+        size_t first;
+        size_t end = smoke_starting(st, &first);
+        for (size_t i = first; i < end; i++) {
+            engine_activate_scene(ctx, self, st->layers.chars[i], "smoke");
+            ac_insert(&ctx->active_characters, st->layers.chars[i]);
         }
         engine_update(ctx, self);
         return engine_frame(ctx);
@@ -367,12 +488,10 @@ static void smoke_destroy(Effect *self) {
     if (!st) {
         return;
     }
-    if (st->has_fill_alg) {
-        breadth_first_free(&st->fill_alg);
-    }
+    tree_layers_free(&st->layers);
+    free(st->cells);
+    free(st->groups);
     framemo_free(st->paint_runs);
-    free(st->character_final_color_map);
-    free(st->final_present);
     free(st);
     free(self);
 }

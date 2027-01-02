@@ -43,9 +43,10 @@ typedef struct {
     size_t waypoints_len;
     size_t waypoints_cap;
     double total_distance;
-    uint64_t identity;           // distinguishes reused allocator addresses
     bool custom_waypoint_ids;    // an explicitly named waypoint existed
-    uint64_t geometry_revision;  // invalidates captured segment arithmetic
+    // The character whose MotionWord lane owns current_step and
+    // last_distance_reached (engine/motion_batch.h), or -1.
+    int32_t mirrored_by;
     int64_t current_step;
     int64_t max_steps;
     int64_t hold_time_remaining;
@@ -55,14 +56,13 @@ typedef struct {
 } Path;
 
 typedef struct {
-    int32_t render_id;  // arena index, for the renderer's change log
+    Coord current_coord;
+    const char *active_path;  // interned path id, or NULL
     OrdMap paths;  // char* -> Path*
     const char *completed_path;  // interned path id, or NULL
-    Coord current_coord;
-    Coord previous_coord;
-    size_t active_path_slot;  // cached OrdMap slot for the active path
-    bool active_path_slot_valid;
-    const char *active_path;  // interned path id, or NULL
+    int32_t render_id;  // arena index, for the renderer's change log
+    uint32_t active_path_slot : 31;  // cached OrdMap slot for the active path
+    bool active_path_slot_valid : 1;
 } Motion;
 
 void waypoint_free(Waypoint *w);

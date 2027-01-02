@@ -42,6 +42,12 @@ Color orig_ramp(const Color *stops, size_t n, double t);
 // Sets the symbol and colours; NULL fg or bg leaves that channel unset. The
 // symbol is a string-table handle: the restyle path never hashes text.
 void orig_look(EngineCtx *ctx, CharId id, SymbolId symbol, const Color *fg, const Color *bg);
+// A look resolved once and worn by any number of characters. Only valid while
+// orig_looks_shared: under --existing-color-handling always a character's own
+// input colours override the look, so each one needs orig_look.
+bool orig_looks_shared(const EngineCtx *ctx);
+VisualHandle orig_visual(const EngineCtx *ctx, SymbolId symbol, const Color *fg, const Color *bg);
+void orig_show(EngineCtx *ctx, CharId id, VisualHandle visual);
 // The character's own input symbol, as a handle.
 SymbolId orig_input_symbol(const EngineCtx *ctx, CharId id);
 // Interns every symbol of a list once, for orig_look. Free with free().

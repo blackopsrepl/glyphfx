@@ -15,8 +15,10 @@
 #include "engine/render_log.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/flight.h"
 #include "engine/motion.h"
 #include "engine/particles.h"
+#include "engine/overlay.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/graphics.h"
@@ -36,6 +38,53 @@ typedef struct {
     bool has_sparks_pool;
 } Laser;
 
+#define SPARK_POOL 2000
+#define SPAWN_DURATION 3
+#define LASER_DURATION 3
+
+// Everything in flight or cooling started a known number of ticks ago and runs
+// for a fixed time, so each kind is a queue whose oldest end first.
+typedef struct {
+    uint32_t cell;
+    int64_t age;
+    const Frame *frames;
+} EtchedCell;
+
+typedef struct {
+    uint32_t number;  // in the order of creation, which decides its rank
+    int64_t age;
+    Coord at;
+} PaintedSpark;
+
+typedef struct {
+    Overlay stage;
+    Flight flight;
+    const Frame **spawn;  // by CharId
+    size_t spawn_len;
+    EtchedCell *etched;
+    size_t etched_head, etched_len;
+    PaintedSpark *sparks;
+    size_t sparks_head, sparks_len, sparks_cap;
+    // Sparks made when the pool ran out are never taken back: they burn down,
+    // land and stay.
+    PaintedSpark *strays;
+    size_t strays_len, strays_cap;
+    Flight stray_flight;
+    bool strays_busy;
+    uint8_t *spark_symbol;  // by spark number
+    size_t sparks_made, sparks_made_cap;
+    uint32_t *idle;  // a stack
+    size_t idle_len, idle_cap;
+    LookTable spark_looks;
+    LookTable laser_looks;
+    Gradient spark_gradient;
+    Gradient laser_gradient;
+    Scene *plain;  // stands for the scenes of sparks and beam
+    size_t beam_len;
+    Coord position;
+    int64_t frames;
+} EtchPaint;
+
 typedef struct {
     LaserEtchConfig config;
     ColorPair *character_final_color_map;
@@ -48,6 +97,7 @@ typedef struct {
     int64_t char_delay;
     Laser *laser;
     FrameMemo *spark_runs;
+    EtchPaint *paint;  // NULL when the characters run through the engine
 } LaserEtch;
 
 typedef struct {
@@ -367,6 +417,290 @@ static Laser *laseretch_make_laser(Effect *self, EngineCtx *ctx) {
     return laser;
 }
 
+static char *const SPARK_SYMBOLS[3] = {".", ",", "*"};
+static char *const LASER_SYMBOLS[2] = {"*", "/"};
+
+static void paint_free(EtchPaint *p) {
+    if (!p) return;
+    overlay_free(&p->stage);
+    flight_free(&p->flight);
+    flight_free(&p->stray_flight);
+    free(p->strays);
+    free(p->spawn);
+    free(p->etched);
+    free(p->sparks);
+    free(p->spark_symbol);
+    free(p->idle);
+    look_table_free(&p->spark_looks);
+    look_table_free(&p->laser_looks);
+    gradient_free(&p->spark_gradient);
+    gradient_free(&p->laser_gradient);
+    free(p);
+}
+
+static void *paint_grow(void *items, size_t *cap, size_t need, size_t size) {
+    if (need <= *cap) return items;
+    while (*cap < need) *cap = *cap ? *cap * 2 : 256;
+    void *grown = realloc(items, *cap * size);
+    if (!grown) {
+        fputs("glyphfx: out of memory (laseretch)\n", stderr);
+        abort();
+    }
+    return grown;
+}
+
+static bool paint_possible(const EngineCtx *ctx, const CharId *characters, size_t n) {
+    ExistingColorHandling handling = ctx->terminal.config.existing_color_handling;
+    if (handling == EXISTING_COLOR_DYNAMIC || n == 0) return false;
+    for (size_t i = 0; i < n && handling == EXISTING_COLOR_ALWAYS; i++) {
+        if (ctx->terminal.arena.items[characters[i]].uses_input_preexisting_colors) return false;
+    }
+    return true;
+}
+
+// The frames of a fresh character: a caret, then its symbol cooling down.
+static const FrameRun *paint_spawn(const LaserEtchConfig *cfg, EngineCtx *ctx, FrameMemo *memo, CharId id,
+                                   Color final) {
+    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    const FrameRun *known = framemo_get_run(memo, ch->input_symbol, final);
+    if (known) return known;
+    Easing no_ease;
+    memset(&no_ease, 0, sizeof(no_ease));
+    animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease, "spawn",
+                        ch->uses_input_preexisting_colors);
+    Scene *scene = (Scene *)om_get(&ch->animation.scenes, "spawn");
+    size_t n = cfg->cool_gradient_stops.len;
+    Color *stops = malloc((n + 1) * sizeof(Color));
+    Gradient cooling;
+    if (!scene || !stops) {
+        free(stops);
+        return NULL;
+    }
+    if (n) memcpy(stops, cfg->cool_gradient_stops.items, n * sizeof(Color));
+    stops[n] = final;
+    int rc = gradient_with_steps(stops, n + 1, 8, false, &cooling);
+    free(stops);
+    if (rc != 0) return NULL;
+    VisualParams caret;
+    memset(&caret, 0, sizeof(caret));
+    caret.has_colors = true;
+    caret.colors.has_fg = true;
+    color_from_hex("ffe680", &caret.colors.fg);
+    const char *symbols[1] = {ch->input_symbol};
+    rc = scene_add_frame(scene, "^", SPAWN_DURATION, &caret);
+    if (rc == 0) rc = scene_apply_gradient_to_symbols(scene, symbols, 1, SPAWN_DURATION, &cooling, NULL);
+    gradient_free(&cooling);
+    if (rc != 0 || framemo_put(memo, ch->input_symbol, final, scene) != 0) return NULL;
+    return framemo_get_run(memo, ch->input_symbol, final);
+}
+
+static void paint_make_spark(EtchPaint *p, EngineCtx *ctx) {
+    p->spark_symbol = paint_grow(p->spark_symbol, &p->sparks_made_cap, p->sparks_made + 1, sizeof(uint8_t));
+    p->spark_symbol[p->sparks_made++] = (uint8_t)rng_choice_index(&ctx->rng, 3);
+}
+
+static void paint_idle(EtchPaint *p, uint32_t spark) {
+    p->idle = paint_grow(p->idle, &p->idle_cap, p->idle_len + 1, sizeof(uint32_t));
+    p->idle[p->idle_len++] = spark;
+}
+
+static int paint_build(LaserEtch *st, EngineCtx *ctx, const CoordColorMap *mapping, const CharId *characters,
+                       size_t n) {
+    const LaserEtchConfig *cfg = &st->config;
+    EtchPaint *p = st->paint = calloc(1, sizeof(*p));
+    FrameMemo *memo = framemo_new();
+    if (!p || !memo) {
+        framemo_free(memo);
+        return -1;
+    }
+    Color white;
+    color_from_hex("ffffff", &white);
+    Easing sine = easing_named(EASE_OUT_SINE);
+    flight_init(&p->flight, true, &sine);
+    flight_init(&p->stray_flight, true, &sine);
+    p->spawn = calloc(ctx->terminal.arena.len + 1, sizeof(Frame *));
+    p->etched = malloc((ctx->terminal.arena.len + 1) * sizeof(EtchedCell));
+    int rc = overlay_init(&p->stage, &ctx->terminal) == 0 && p->spawn && p->etched ? 0 : -1;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        const Color *mapped = coordcolormap_get(mapping, ctx->terminal.arena.items[characters[i]].input_coord);
+        const FrameRun *run = paint_spawn(cfg, ctx, memo, characters[i], mapped ? *mapped : white);
+        if (run) {
+            p->spawn[characters[i]] = run->frames;
+            p->spawn_len = run->len;
+        } else {
+            rc = -1;
+        }
+    }
+    framemo_free(memo);
+    Animation *first = &ctx->terminal.arena.items[characters[0]].animation;
+    p->plain = (Scene *)om_get(&first->scenes, "spawn");
+    return rc == 0 && p->plain ? 0 : -1;
+}
+
+static int paint_make_laser(LaserEtch *st, EngineCtx *ctx) {
+    const LaserEtchConfig *cfg = &st->config;
+    EtchPaint *p = st->paint;
+    int64_t laser_steps[1] = {6};
+    int64_t spark_steps[2] = {3, 8};
+    if (gradient_new(cfg->laser_gradient_stops.items, cfg->laser_gradient_stops.len, laser_steps, 1, true, true,
+                     &p->laser_gradient) != 0 ||
+        gradient_new(cfg->spark_gradient_stops.items, cfg->spark_gradient_stops.len, spark_steps, 2, false, false,
+                     &p->spark_gradient) != 0 ||
+        look_table_init(&p->laser_looks, LASER_SYMBOLS, 2, p->laser_gradient.spectrum, p->laser_gradient.len) != 0 ||
+        look_table_init(&p->spark_looks, SPARK_SYMBOLS, 3, p->spark_gradient.spectrum, p->spark_gradient.len) != 0) {
+        return -1;
+    }
+    for (uint32_t k = 0; k < SPARK_POOL; k++) {
+        paint_make_spark(p, ctx);
+        paint_idle(p, k);
+    }
+    p->beam_len = (size_t)ctx->terminal.canvas.top + 1;
+    return 0;
+}
+
+// Ranks follow the ids the characters would have: the text below everything,
+// then the first sparks, the beam, and the sparks made when those ran out.
+static uint32_t spark_rank(const EtchPaint *p, uint32_t spark) {
+    return 2 + spark + (spark < SPARK_POOL ? 0 : (uint32_t)p->beam_len);
+}
+
+static void paint_emit(EtchPaint *p, EngineCtx *ctx) {
+    uint32_t spark;
+    if (p->idle_len) {
+        spark = p->idle[--p->idle_len];
+    } else {
+        spark = (uint32_t)p->sparks_made;
+        paint_make_spark(p, ctx);
+    }
+    int64_t column = rng_randint(&ctx->rng, p->position.column - 20, p->position.column + 20);
+    Coord control = coord_new(column, p->position.row + rng_randint(&ctx->rng, -10, 20));
+    Coord target = coord_new(column, ctx->terminal.canvas.bottom);
+    PaintedSpark made = {.number = spark, .at = p->position};
+    int rc;
+    if (spark >= SPARK_POOL) {
+        p->strays = paint_grow(p->strays, &p->strays_cap, p->strays_len + 1, sizeof(PaintedSpark));
+        rc = flight_launch(&p->stray_flight, (uint32_t)p->strays_len, p->position, target, control, 0.3);
+        p->strays[p->strays_len++] = made;
+    } else {
+        if (p->sparks_head > 1024 && p->sparks_head * 2 > p->sparks_len) {
+            p->sparks_len -= p->sparks_head;
+            memmove(p->sparks, p->sparks + p->sparks_head, p->sparks_len * sizeof(PaintedSpark));
+            for (size_t k = 0; k < p->flight.len; k++) p->flight.tag[k] -= (uint32_t)p->sparks_head;
+            p->sparks_head = 0;
+        }
+        p->sparks = paint_grow(p->sparks, &p->sparks_cap, p->sparks_len + 1, sizeof(PaintedSpark));
+        rc = flight_launch(&p->flight, (uint32_t)p->sparks_len, p->position, target, control, 0.3);
+        p->sparks[p->sparks_len++] = made;
+    }
+    if (rc != 0) {
+        fputs("glyphfx: out of memory (laseretch)\n", stderr);
+        abort();
+    }
+}
+
+static int by_number(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void paint_strays(EtchPaint *p, int64_t cooling_frames) {
+    Flight *f = &p->stray_flight;
+    const int64_t life = (int64_t)p->spark_gradient.len * cooling_frames;
+    flight_advance(f);
+    for (size_t k = f->len; k-- > 0;) {
+        p->strays[f->tag[k]].at = coord_new(f->column[k], f->row[k]);
+        if (flight_over(f, k)) flight_remove(f, k);
+    }
+    p->strays_busy = f->len > 0;
+    for (size_t k = 0; k < p->strays_len; k++) {
+        PaintedSpark *spark = &p->strays[k];
+        if (spark->age < life) spark->age++;
+        if (spark->age < life) p->strays_busy = true;
+        overlay_move(&p->stage, overlay_cell(&p->stage, spark->at.column, spark->at.row), spark_rank(p, spark->number),
+                   look_table_get(&p->spark_looks, p->plain, p->spark_symbol[spark->number],
+                                  (size_t)((spark->age - 1) / cooling_frames)));
+    }
+}
+
+static void paint_sparks(EtchPaint *p, int64_t cooling_frames) {
+    Flight *f = &p->flight;
+    const int64_t life = (int64_t)p->spark_gradient.len * cooling_frames;
+    flight_advance(f);
+    for (size_t k = f->len; k-- > 0;) {
+        PaintedSpark *spark = &p->sparks[f->tag[k]];
+        spark->at = coord_new(f->column[k], f->row[k]);
+        // Done moving, or burning out on this tick.
+        if (flight_over(f, k) || spark->age + 1 == life) flight_remove(f, k);
+    }
+    size_t idle = p->idle_len;
+    for (size_t k = p->sparks_head; k < p->sparks_len; k++) {
+        PaintedSpark *spark = &p->sparks[k];
+        if (++spark->age == life) {
+            p->sparks_head = k + 1;
+            paint_idle(p, spark->number);
+            continue;
+        }
+        overlay_move(&p->stage, overlay_cell(&p->stage, spark->at.column, spark->at.row), spark_rank(p, spark->number),
+                   look_table_get(&p->spark_looks, p->plain, p->spark_symbol[spark->number],
+                                  (size_t)((spark->age - 1) / cooling_frames)));
+    }
+    // Sparks that burn out together become idle in the order of their ids.
+    if (p->idle_len - idle > 1) qsort(p->idle + idle, p->idle_len - idle, sizeof(uint32_t), by_number);
+}
+
+static const char *paint_next_frame(LaserEtch *st, EngineCtx *ctx) {
+    EtchPaint *p = st->paint;
+    if (p->frames && st->pending_head >= st->pending_len && p->etched_head == p->etched_len &&
+        p->sparks_head == p->sparks_len && !p->strays_busy) {
+        return NULL;
+    }
+    p->frames++;
+    if (st->char_delay == 0) {
+        for (int64_t i = 0; i < st->config.etch_speed && st->pending_head < st->pending_len; i++) {
+            CharId next = st->pending_chars[st->pending_head++];
+            while (strcmp(ctx->terminal.arena.items[next].input_symbol, " ") == 0 &&
+                   !laseretch_has_input_colors(ctx, next) && st->pending_head < st->pending_len) {
+                next = st->pending_chars[st->pending_head++];
+            }
+            p->position = ctx->terminal.arena.items[next].input_coord;
+            uint32_t cell = overlay_cell(&p->stage, p->position.column, p->position.row);
+            if (p->spawn[next]) {
+                p->etched[p->etched_len++] = (EtchedCell){.cell = cell, .frames = p->spawn[next]};
+            } else {
+                // The order can end on a filler cell, which just appears.
+                overlay_rest(&p->stage, cell, 1, ctx->terminal.arena.items[next].animation.current_visual);
+            }
+            paint_emit(p, ctx);
+        }
+        st->char_delay = st->config.etch_delay;
+    } else {
+        st->char_delay -= 1;
+    }
+    const int64_t life = (int64_t)p->spawn_len * SPAWN_DURATION;
+    for (size_t k = p->etched_head; k < p->etched_len; k++) {
+        EtchedCell *etched = &p->etched[k];
+        int64_t since = etched->age++;
+        if (etched->age == life) p->etched_head = k + 1;
+        if (since % SPAWN_DURATION == 0) {
+            overlay_rest(&p->stage, etched->cell, 1, etched->frames[since / SPAWN_DURATION].visual);
+        }
+    }
+    if (st->pending_head < st->pending_len) {
+        size_t turn = (size_t)((p->frames - 1) / LASER_DURATION);
+        for (size_t k = 0; k < p->beam_len; k++) {
+            uint32_t cell = overlay_cell(&p->stage, p->position.column + (int64_t)k, p->position.row + (int64_t)k);
+            if (cell == OVERLAY_NOWHERE) break;
+            overlay_move(&p->stage, cell, 2 + SPARK_POOL + (uint32_t)k,
+                       look_table_get(&p->laser_looks, p->plain, k > 0, (turn + k) % p->laser_gradient.len));
+        }
+    }
+    paint_sparks(p, st->config.spark_cooling_frames);
+    if (p->strays_len) paint_strays(p, st->config.spark_cooling_frames);
+    overlay_show(&p->stage);
+    return engine_frame(ctx);
+}
+
 static int laseretch_build(Effect *self, EngineCtx *ctx) {
     LaserEtch *st = self->state;
     LaserEtchConfig *cfg = &st->config;
@@ -403,7 +737,11 @@ static int laseretch_build(Effect *self, EngineCtx *ctx) {
     color_from_hex("ffe680", &spawn_color);
 
     int rc = 0;
-    for (size_t i = 0; i < chars_len && rc == 0; i++) {
+    bool painted = paint_possible(ctx, characters, chars_len);
+    if (painted) {
+        rc = paint_build(st, ctx, &final_gradient_mapping, characters, chars_len);
+    }
+    for (size_t i = 0; i < chars_len && rc == 0 && !painted; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
         Coord input_coord = ch->input_coord;
@@ -588,6 +926,9 @@ static int laseretch_build(Effect *self, EngineCtx *ctx) {
 
     // LaserEtchIterator.__init__ tail
     st->char_delay = 0;
+    if (painted) {
+        return paint_make_laser(st, ctx);
+    }
     Laser *laser = laseretch_make_laser(self, ctx);
     if (!laser) {
         return -1;
@@ -601,6 +942,9 @@ static int laseretch_build(Effect *self, EngineCtx *ctx) {
 
 static const char *laseretch_next_frame(Effect *self, EngineCtx *ctx) {
     LaserEtch *st = self->state;
+    if (st->paint) {
+        return paint_next_frame(st, ctx);
+    }
     bool has_pending = st->pending_head < st->pending_len;
     if (!has_pending && ac_is_empty(&ctx->active_characters)) {
         return NULL;
@@ -657,6 +1001,7 @@ static void laseretch_destroy(Effect *self) {
     if (!st) {
         return;
     }
+    paint_free(st->paint);
     framemo_free(st->spark_runs);
     if (st->laser) {
         if (st->laser->has_sparks_pool) {

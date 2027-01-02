@@ -7,11 +7,14 @@
 #include "effects/registry.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/flock.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 
 typedef struct {
     ExpandConfig config;
+    bool flocking;  // the characters fly as a flock, not through the engine
+    Flock flock;
 } Expand;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -60,6 +63,25 @@ void expand_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
+static int expand_build_flock(Expand *st, EngineCtx *ctx, const CharId *characters, size_t n,
+                              const CoordColorMap *mapping, Color first) {
+    const ExpandConfig *cfg = &st->config;
+    st->flocking = true;
+    int rc = flock_init(&st->flock, ctx, &cfg->expand_easing, first, 0, true);
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        Coord home = ctx->terminal.arena.items[characters[i]].input_coord;
+        Color final_fg;
+        memset(&final_fg, 0, sizeof(final_fg));
+        const Color *cc = coordcolormap_get(mapping, home);
+        if (cc) final_fg = *cc;
+        rc = flock_dress(&st->flock, ctx, characters[i], &final_fg);
+        if (rc == 0) {
+            rc = flock_launch(&st->flock, characters[i], ctx->terminal.canvas.center, home, cfg->movement_speed);
+        }
+    }
+    return rc;
+}
+
 static int expand_build(Effect *self, EngineCtx *ctx) {
     Expand *st = self->state;
     ExpandConfig *cfg = &st->config;
@@ -81,13 +103,6 @@ static int expand_build(Effect *self, EngineCtx *ctx) {
 
     bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
 
-    // The reference builds the final-color map in a first pass, then re-queries
-    // the characters (RNG-neutral for this sort) and sets up motion.
-    size_t ignored_n = 0;
-    CharId *first_pass = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &ignored_n);
-    free(first_pass);
-
     size_t n = 0;
     CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
@@ -96,7 +111,10 @@ static int expand_build(Effect *self, EngineCtx *ctx) {
     memset(&no_ease, 0, sizeof(no_ease));
 
     int rc = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
+    if (flock_fits(ctx, characters, n, cfg->movement_speed)) {
+        rc = expand_build_flock(st, ctx, characters, n, &mapping, final_gradient.spectrum[0]);
+    }
+    for (size_t i = 0; i < n && rc == 0 && !st->flocking; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
         bool has_input_fg = ch->animation.has_input_fg;
@@ -225,6 +243,12 @@ static int expand_build(Effect *self, EngineCtx *ctx) {
 }
 
 static const char *expand_next_frame(Effect *self, EngineCtx *ctx) {
+    Expand *st = self->state;
+    if (st->flocking) {
+        if (!flock_busy(&st->flock)) return NULL;
+        flock_tick(&st->flock, ctx);
+        return engine_frame(ctx);
+    }
     if (!ac_is_empty(&ctx->active_characters)) {
         engine_update(ctx, self);
         return engine_frame(ctx);
@@ -237,6 +261,7 @@ static void expand_destroy(Effect *self) {
     if (!st) {
         return;
     }
+    flock_free(&st->flock);
     free(st);
     free(self);
 }

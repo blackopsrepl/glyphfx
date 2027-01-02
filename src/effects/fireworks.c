@@ -13,17 +13,59 @@
 #include "engine/character.h"
 #include "engine/ctx.h"
 #include "engine/motion.h"
+#include "engine/stage.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/geometry.h"
 #include "utils/graphics.h"
 #include "utils/pycompat.h"
+#include "utils/strtab.h"
 
 typedef struct {
     CharId *items;
     size_t len;
     size_t cap;
 } IdVec;
+
+// What the build draws at random for a character of a staged shell.
+typedef struct {
+    Coord explode;
+    double speed;
+    const LookRun *bloom;
+    const LookRun *fall;
+} Charge;
+
+// A shell on its way up: its characters are one until it bursts.
+typedef struct {
+    Glide apex;
+    size_t shell;
+    uint32_t character_id;  // the highest, which is the one drawn
+    int64_t ticks;
+} Rocket;
+
+// A character of a burst shell. It flies a line and then a curve, and after
+// that a second path that is only a curve.
+typedef struct {
+    double from[2], turn[2], control[2], to[2];
+    double near, bend, total;  // the line's length, the curve's, the path's
+    const EaseCurve *curve;
+    const double *factors;
+    int64_t step, steps;
+    int64_t fall_start;
+    const LookRun *bloom;
+    const LookRun *fall;
+    Coord home;
+    uint32_t character_id;
+    bool falling;
+} Spark;
+
+#define FALL_TICKS 10
+
+typedef struct {
+    Coord from;  // the launch coordinate and the apex
+    Coord apex;
+    VisualHandle look;
+} ShellPlan;
 
 typedef struct {
     FireworksConfig config;
@@ -36,6 +78,19 @@ typedef struct {
     bool *final_present;
     size_t map_len;
     int64_t launch_delay;
+    // Without input colours to respect, the show is drawn on a stage and no
+    // character runs in the engine.
+    bool staged;
+    Stage stage;
+    EaseCurve apex_curve, explode_curve, fall_curve;
+    LookRuns blooms, falls;
+    ShellPlan *plans;  // by shell
+    Charge *charges;   // by arena slot
+    VisualHandle white;
+    Rocket *rockets;
+    size_t rockets_len;
+    Spark *sparks;
+    size_t sparks_len;
 } Fireworks;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -160,6 +215,16 @@ static int prepare_waypoints(Fireworks *st, Effect *self, EngineCtx *ctx) {
             origin_coord = coord_new(origin_x, origin_y);
             coordvec_free(&explode_waypoint_coords);
             explode_waypoint_coords = find_coords_in_circle(origin_coord, st->explode_distance);
+        }
+        if (st->staged) {
+            // Its shell is pushed once full, as number shells_len.
+            st->plans[st->shells_len] = (ShellPlan){coord_new(origin_x, canvas_bottom), origin_coord, 0};
+            Charge *charge = &st->charges[id];
+            charge->speed = rng_uniform(&ctx->rng, 0.2, 0.4);
+            charge->explode =
+                explode_waypoint_coords.items[rng_choice_index(&ctx->rng, explode_waypoint_coords.len)];
+            idvec_push(&firework_shell, id);
+            continue;
         }
         Coord input_coord = ctx->terminal.arena.items[id].input_coord;
 
@@ -347,7 +412,25 @@ static int prepare_scenes(Fireworks *st, Effect *self, EngineCtx *ctx) {
             rc = -1;
             break;
         }
-        for (size_t ii = 0; ii < shell->len && rc == 0; ii++) {
+        if (st->staged) {
+            st->plans[si].look = look_of(&ctx->terminal, strtab_handle(cfg->firework_symbol), &shell_color);
+        }
+        for (size_t ii = 0; ii < shell->len && rc == 0 && st->staged; ii++) {
+            CharId id = shell->items[ii];
+            SymbolId symbol = strtab_interned_handle(ctx->terminal.arena.items[id].input_symbol);
+            Charge *charge = &st->charges[id];
+            charge->bloom = stage_runs_find(&st->blooms, symbol, &shell_color, &shell_color);
+            if (!charge->bloom) {
+                charge->bloom = stage_runs_add(&st->blooms, symbol, &shell_color, &shell_color,
+                                              shell_gradient.spectrum, shell_gradient.len);
+            }
+            charge->fall =
+                stage_runs_fade(&st->falls, symbol, &shell_color, &st->character_final_color_map[id].fg, 15);
+            if (!charge->bloom || !charge->fall) {
+                rc = -1;
+            }
+        }
+        for (size_t ii = 0; ii < shell->len && rc == 0 && !st->staged; ii++) {
             CharId id = shell->items[ii];
             EffectCharacter *ch = &ctx->terminal.arena.items[id];
             const char *input_symbol = ch->input_symbol;
@@ -495,6 +578,153 @@ static int prepare_scenes(Fireworks *st, Effect *self, EngineCtx *ctx) {
     return rc;
 }
 
+static int show_init(Fireworks *st, EngineCtx *ctx) {
+    Terminal *t = &ctx->terminal;
+    size_t n = t->input_characters_len;
+    st->staged = true;
+    ease_curve_init(&st->apex_curve, easing_named(EASE_OUT_EXPO));
+    ease_curve_init(&st->explode_curve, easing_named(EASE_OUT_CIRC));
+    ease_curve_init(&st->fall_curve, easing_named(EASE_IN_OUT_QUART));
+    stage_runs_init(&st->blooms, t);
+    stage_runs_init(&st->falls, t);
+    Color white;
+    color_from_hex("FFFFFF", &white);
+    st->white = look_of(t, strtab_handle(st->config.firework_symbol), &white);
+    st->plans = calloc(n + 2, sizeof(ShellPlan));
+    st->charges = calloc(t->arena.len + 1, sizeof(Charge));
+    st->rockets = malloc((n + 1) * sizeof(Rocket));
+    st->sparks = malloc((n + 1) * sizeof(Spark));
+    return st->plans && st->charges && st->rockets && st->sparks && stage_init(&st->stage, t, n) == 0 ? 0 : -1;
+}
+
+static inline void point_set(double to[2], Coord at) {
+    to[0] = (double)at.column;
+    to[1] = (double)at.row;
+}
+
+static void spark_path(Spark *spark, EaseCurve *curve, double speed) {
+    spark->total = spark->bend + spark->near;
+    spark->step = 0;
+    spark->steps = py_round_half_even(spark->total / speed);
+    spark->curve = curve;
+    spark->factors = ease_curve_get(curve, spark->steps);
+}
+
+static void spark_explode(Fireworks *st, Spark *spark, const Charge *charge, Coord at, Coord apex) {
+    Coord control = extrapolate_along_ray(apex, charge->explode, (double)py_floor_div(st->explode_distance, 2));
+    Coord bloom = coord_new(control.column, control.row - 7 < 1 ? 1 : control.row - 7);
+    point_set(spark->from, at);
+    point_set(spark->turn, charge->explode);
+    point_set(spark->control, control);
+    point_set(spark->to, bloom);
+    spark->near = find_length_of_line(at, charge->explode, true);
+    spark->bend = find_length_of_bezier_curve(charge->explode, &control, 1, bloom);
+    spark->bloom = charge->bloom;
+    spark->fall = charge->fall;
+    spark->falling = false;
+    spark_path(spark, &st->explode_curve, charge->speed);
+}
+
+static void spark_fall(Fireworks *st, Spark *spark, Spot spot) {
+    Coord at = coord_new(spot.column, spot.row);
+    // The control point is under the bloom, which ended the last path.
+    Coord control = coord_new((int64_t)spark->to[0], 1);
+    point_set(spark->turn, at);
+    point_set(spark->control, control);
+    point_set(spark->to, spark->home);
+    spark->near = 0.0;
+    spark->bend = find_length_of_bezier_curve(at, &control, 1, spark->home);
+    spark->falling = true;
+    spark->fall_start = st->stage.now;
+    spark_path(spark, &st->fall_curve, 0.6);
+}
+
+static inline Spot spark_step(Spark *spark) {
+    if (spark->steps == 0) {
+        Spot end = {(int32_t)spark->to[0], (int32_t)spark->to[1]};
+        return end;
+    }
+    spark->step++;
+    double distance = ease_curve_at(spark->curve, spark->factors, spark->step, spark->steps) * spark->total;
+    if (distance <= spark->near) return spot_on_line(spark->from, spark->turn, distance / spark->near);
+    distance -= spark->near;
+    double t = spark->bend == 0.0 ? 0.0 : segment_share(distance, spark->bend);
+    return spot_on_curve(spark->turn, spark->control, spark->to, t);
+}
+
+// The bloom follows the steps of the path it plays over.
+static inline VisualHandle spark_bloom(const Spark *spark) {
+    double step = spark->step > 1 ? (double)spark->step : 1.0;
+    double steps = spark->steps > 1 ? (double)spark->steps : 1.0;
+    size_t last = spark->bloom->len - 1;
+    size_t at = (size_t)round_half_even_32((double)last * (step / steps));
+    return spark->bloom->looks[at < last ? at : last];
+}
+
+static void rocket_launch(Fireworks *st, const EngineCtx *ctx, size_t shell) {
+    const IdVec *members = &st->shells[shell];
+    if (!members->len) return;
+    Rocket *rocket = &st->rockets[st->rockets_len++];
+    rocket->shell = shell;
+    rocket->ticks = 0;
+    rocket->character_id = 0;
+    for (size_t i = 0; i < members->len; i++) {
+        uint32_t character_id = ctx->terminal.arena.items[members->items[i]].character_id;
+        if (character_id > rocket->character_id) rocket->character_id = character_id;
+    }
+    glide_start(&rocket->apex, &st->apex_curve, 0.35, st->plans[shell].from, st->plans[shell].apex);
+}
+
+static void rocket_burst(Fireworks *st, const EngineCtx *ctx, const Rocket *rocket, Spot at) {
+    IdVec *members = &st->shells[rocket->shell];
+    for (size_t i = 0; i < members->len; i++) {
+        const EffectCharacter *ch = &ctx->terminal.arena.items[members->items[i]];
+        Spark *spark = &st->sparks[st->sparks_len++];
+        spark->character_id = ch->character_id;
+        spark->home = ch->input_coord;
+        spark_explode(st, spark, &st->charges[members->items[i]], coord_new(at.column, at.row),
+                      st->plans[rocket->shell].apex);
+        stage_put(&st->stage, stage_cell(&st->stage, at.column, at.row), stage_rank(2, spark->character_id),
+                  spark_bloom(spark));
+    }
+    idvec_free(members);
+}
+
+static void fireworks_draw(Fireworks *st, const EngineCtx *ctx) {
+    Stage *s = &st->stage;
+    stage_begin(s);
+    for (size_t i = 0; i < st->sparks_len;) {
+        Spark *spark = &st->sparks[i];
+        Spot at = spark_step(spark);
+        uint32_t cell = stage_cell(s, at.column, at.row);
+        bool over = spark->step == spark->steps;
+        if (over && spark->falling) {
+            stage_land(s, cell, stage_rank(0, spark->character_id), spark->fall, FALL_TICKS, spark->fall_start);
+            *spark = st->sparks[--st->sparks_len];
+            continue;
+        }
+        if (over) spark_fall(st, spark, at);
+        stage_put(s, cell, stage_rank(2, spark->character_id),
+                  spark->falling ? look_run_at(spark->fall, s->now - spark->fall_start, FALL_TICKS)
+                                 : spark_bloom(spark));
+        i++;
+    }
+    for (size_t i = 0; i < st->rockets_len;) {
+        Rocket *rocket = &st->rockets[i];
+        Spot at = glide_step(&rocket->apex);
+        if (glide_over(&rocket->apex)) {
+            rocket_burst(st, ctx, rocket, at);
+            *rocket = st->rockets[--st->rockets_len];
+            continue;
+        }
+        // Two ticks in the shell's colour, one in white.
+        VisualHandle look = rocket->ticks++ % 3 < 2 ? st->plans[rocket->shell].look : st->white;
+        stage_put(s, stage_cell(s, at.column, at.row), stage_rank(2, rocket->character_id), look);
+        i++;
+    }
+    stage_end(s);
+}
+
 static int fireworks_build(Effect *self, EngineCtx *ctx) {
     Fireworks *st = self->state;
     FireworksConfig *cfg = &st->config;
@@ -511,6 +741,9 @@ static int fireworks_build(Effect *self, EngineCtx *ctx) {
     st->explode_distance = dist;
     st->launch_delay = 0;
 
+    if (ctx->terminal.config.existing_color_handling == EXISTING_COLOR_IGNORE && show_init(st, ctx) != 0) {
+        return -1;
+    }
     if (prepare_waypoints(st, self, ctx) != 0) {
         return -1;
     }
@@ -519,22 +752,28 @@ static int fireworks_build(Effect *self, EngineCtx *ctx) {
 
 static const char *fireworks_next_frame(Effect *self, EngineCtx *ctx) {
     Fireworks *st = self->state;
-    if (st->shells_len > 0 || !ac_is_empty(&ctx->active_characters)) {
+    if (st->shells_len > 0 || !ac_is_empty(&ctx->active_characters) || st->rockets_len > 0 || st->sparks_len > 0 ||
+        st->stage.fades_len > 0) {
         if (st->shells_len > 0 && st->launch_delay <= 0) {
-            IdVec next_group = st->shells[--st->shells_len];
-            st->shells[st->shells_len].items = NULL;
-            st->shells[st->shells_len].len = 0;
-            st->shells[st->shells_len].cap = 0;
-            for (size_t i = 0; i < next_group.len; i++) {
-                CharId id = next_group.items[i];
-                terminal_set_character_visibility(&ctx->terminal, id, true);
-                ac_insert(&ctx->active_characters, id);
+            size_t shell = --st->shells_len;
+            if (st->staged) {
+                rocket_launch(st, ctx, shell);
+            } else {
+                IdVec *group = &st->shells[shell];
+                for (size_t i = 0; i < group->len; i++) {
+                    terminal_set_character_visibility(&ctx->terminal, group->items[i], true);
+                    ac_insert(&ctx->active_characters, group->items[i]);
+                }
+                idvec_free(group);
             }
-            idvec_free(&next_group);
             st->launch_delay = (int64_t)((double)st->config.launch_delay * rng_uniform(&ctx->rng, 0.5, 1.5));
         }
         st->launch_delay -= 1;
-        engine_update(ctx, self);
+        if (st->staged) {
+            fireworks_draw(st, ctx);
+        } else {
+            engine_update(ctx, self);
+        }
         return engine_frame(ctx);
     }
     return NULL;
@@ -545,9 +784,23 @@ static void fireworks_destroy(Effect *self) {
     if (!st) {
         return;
     }
+    // Shells in the air hold on to their characters until they burst.
+    for (size_t i = 0; i < st->rockets_len; i++) {
+        idvec_free(&st->shells[st->rockets[i].shell]);
+    }
     for (size_t i = 0; i < st->shells_len; i++) {
         idvec_free(&st->shells[i]);
     }
+    stage_free(&st->stage);
+    ease_curve_free(&st->apex_curve);
+    ease_curve_free(&st->explode_curve);
+    ease_curve_free(&st->fall_curve);
+    stage_runs_free(&st->blooms);
+    stage_runs_free(&st->falls);
+    free(st->plans);
+    free(st->charges);
+    free(st->rockets);
+    free(st->sparks);
     free(st->shells);
     free(st->character_final_color_map);
     free(st->final_present);

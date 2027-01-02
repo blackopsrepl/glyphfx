@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,12 +12,15 @@
 #include "engine/canvas.h"
 #include "engine/character.h"
 #include "engine/ctx.h"
+#include "engine/flight.h"
 #include "engine/motion.h"
+#include "engine/overlay.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/geometry.h"
 #include "utils/graphics.h"
 #include "utils/pycompat.h"
+#include "utils/strtab.h"
 
 typedef enum {
     CRUMBLE_FALLING,
@@ -31,6 +35,57 @@ typedef struct {
     size_t cap;
 } IdVec;
 
+#define DUST_FRAMES 5
+#define SCENE_DURATION 4
+
+// A character of the painted run: everything it ever looks like.
+typedef struct {
+    Coord home;
+    VisualHandle look;  // when it does not play one of the lists
+    VisualHandle dust[DUST_FRAMES];
+    const Frame *weaken;
+    const Frame *flash;
+    const Frame *strengthen;
+} Crumb;
+
+// Characters that started the same list on the same tick.
+typedef struct {
+    size_t first, end;  // in the order they started
+    size_t age;
+} CrumbGroup;
+
+typedef struct {
+    CrumbGroup *items;
+    size_t head, len, cap;
+} CrumbGroups;
+
+// Without input colours to honour, the characters are painted: each is at
+// rest, in a group playing a list of looks in place, or flying. They are known
+// by their place in reading order, which is also the order of their ids.
+typedef struct {
+    Crumb *crumbs;
+    size_t n;
+    size_t weaken_len, flash_len, strengthen_len;
+    Overlay stage;
+    Flight fall;
+    Flight rise;
+    Flight home;
+    CrumbGroups weakening;  // in order of `falling`
+    CrumbGroups flashing;   // in order of `arrived`
+    uint32_t *falling;
+    size_t falling_head;
+    uint32_t *rising;
+    size_t rising_head;
+    uint32_t *arrived;
+    size_t arrived_len;
+    // The characters piled up on the bottom row, per column: below pile_top
+    // none is left, and those gone are marked.
+    uint32_t *column_first;  // the column's characters in by_column, in order
+    uint32_t *by_column;
+    uint32_t *pile_top;      // one past the highest that may be in the pile
+    bool *piled;
+} CrumblePaint;
+
 typedef struct {
     CrumbleConfig config;
     IdVec pending;
@@ -44,6 +99,7 @@ typedef struct {
     int64_t fall_group_maxsize;
     CrumbleStage stage;
     IdVec unvacuumed;
+    CrumblePaint *paint;  // NULL when the characters run through the engine
 } Crumble;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -123,6 +179,416 @@ void crumble_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
+static void paint_free(CrumblePaint *p) {
+    if (!p) return;
+    free(p->crumbs);
+    overlay_free(&p->stage);
+    flight_free(&p->fall);
+    flight_free(&p->rise);
+    flight_free(&p->home);
+    free(p->weakening.items);
+    free(p->flashing.items);
+    free(p->falling);
+    free(p->rising);
+    free(p->arrived);
+    free(p->column_first);
+    free(p->by_column);
+    free(p->pile_top);
+    free(p->piled);
+    free(p);
+}
+
+static void out_of_memory(void) {
+    fputs("glyphfx: out of memory (crumble)\n", stderr);
+    abort();
+}
+
+static bool paint_possible(const EngineCtx *ctx, const CharId *characters, size_t n) {
+    ExistingColorHandling handling = ctx->terminal.config.existing_color_handling;
+    if (handling == EXISTING_COLOR_DYNAMIC || n != ctx->terminal.input_characters_len) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (i && characters[i] <= characters[i - 1]) return false;
+        if (handling == EXISTING_COLOR_ALWAYS &&
+            ctx->terminal.arena.items[characters[i]].uses_input_preexisting_colors) return false;
+    }
+    return true;
+}
+
+// The frames of a gradient over the character's symbol, made once for each
+// symbol and final colour. The first character to need them holds the scene.
+static const Frame *paint_frames(EngineCtx *ctx, FrameMemo *memo, CharId id, const char *name, Color key,
+                                 const Gradient *gradient, size_t *len) {
+    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    const FrameRun *run = framemo_get_run(memo, ch->input_symbol, key);
+    if (!run) {
+        Easing no_ease;
+        memset(&no_ease, 0, sizeof(no_ease));
+        animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease, name,
+                            ch->uses_input_preexisting_colors);
+        Scene *scene = (Scene *)om_get(&ch->animation.scenes, name);
+        const char *symbols[1] = {ch->input_symbol};
+        if (!scene || scene_apply_gradient_to_symbols(scene, symbols, 1, SCENE_DURATION, gradient, NULL) != 0 ||
+            framemo_put(memo, ch->input_symbol, key, scene) != 0) {
+            return NULL;
+        }
+        run = framemo_get_run(memo, ch->input_symbol, key);
+    }
+    *len = run->len;
+    return run->frames;
+}
+
+static VisualHandle paint_look(const Animation *anim, SymbolId symbol, Color color) {
+    ColorPair pair;
+    memset(&pair, 0, sizeof(pair));
+    pair.has_fg = true;
+    pair.fg = color;
+    return visual_make_appearance_symbol(symbol, &pair, false, anim->no_color, anim->use_xterm_colors);
+}
+
+// What the characters of one final colour share.
+typedef struct {
+    Color final;
+    Color weak;
+    VisualHandle dust[3];
+    Gradient weaken, flash, strengthen;
+    bool made;
+} Shade;
+
+static void shade_free(Shade *s) {
+    if (!s->made) return;
+    gradient_free(&s->weaken);
+    gradient_free(&s->flash);
+    gradient_free(&s->strengthen);
+    s->made = false;
+}
+
+static int shade_make(Shade *s, const Animation *anim, Color final) {
+    static const char *const symbols[3] = {"*", ".", ","};
+    Color white;
+    color_from_hex("#ffffff", &white);
+    shade_free(s);
+    s->final = final;
+    s->weak = color_adjust_brightness(&final, 0.65);
+    Color dust = color_adjust_brightness(&final, 0.55);
+    for (size_t k = 0; k < 3; k++) s->dust[k] = paint_look(anim, strtab_handle(symbols[k]), dust);
+    memset(&s->weaken, 0, sizeof(s->weaken));
+    memset(&s->flash, 0, sizeof(s->flash));
+    memset(&s->strengthen, 0, sizeof(s->strengthen));
+    s->made = true;
+    return gradient_pair(s->weak, dust, 9, &s->weaken) != 0 || gradient_pair(final, white, 6, &s->flash) != 0 ||
+                   gradient_pair(white, final, 9, &s->strengthen) != 0
+               ? -1
+               : 0;
+}
+
+static int paint_build(Crumble *st, EngineCtx *ctx, const CoordColorMap *mapping, const CharId *characters, size_t n) {
+    Terminal *t = &ctx->terminal;
+    CrumblePaint *p = st->paint = calloc(1, sizeof(*p));
+    if (!p) return -1;
+    size_t columns = (size_t)t->canvas.right + 2;
+    p->n = n;
+    p->crumbs = calloc(n + 1, sizeof(Crumb));
+    p->falling = malloc((n + 1) * sizeof(uint32_t));
+    p->rising = malloc((n + 1) * sizeof(uint32_t));
+    p->arrived = malloc((n + 1) * sizeof(uint32_t));
+    p->column_first = calloc(columns + 1, sizeof(uint32_t));
+    p->by_column = malloc((n + 1) * sizeof(uint32_t));
+    p->pile_top = calloc(columns, sizeof(uint32_t));
+    p->piled = calloc(n + 1, sizeof(bool));
+    Easing bounce = easing_named(EASE_OUT_BOUNCE);
+    Easing quint = easing_named(EASE_OUT_QUINT);
+    flight_init(&p->fall, false, &bounce);
+    flight_init(&p->rise, true, &quint);
+    flight_init(&p->home, false, NULL);
+    if (overlay_init(&p->stage, t) != 0 || !p->crumbs || !p->falling || !p->rising || !p->arrived ||
+        !p->column_first || !p->by_column || !p->pile_top || !p->piled) {
+        return -1;
+    }
+    FrameMemo *memos[3] = {framemo_new(), framemo_new(), framemo_new()};
+    Shade shade;
+    memset(&shade, 0, sizeof(shade));
+    int rc = memos[0] && memos[1] && memos[2] ? 0 : -1;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        const EffectCharacter *ch = &t->arena.items[characters[i]];
+        Crumb *crumb = &p->crumbs[i];
+        Color final;
+        memset(&final, 0, sizeof(final));
+        const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+        if (mapped) final = *mapped;
+        if ((!shade.made || !color_eq(&shade.final, &final)) && shade_make(&shade, &ch->animation, final) != 0) {
+            rc = -1;
+            break;
+        }
+        crumb->home = ch->input_coord;
+        crumb->look = paint_look(&ch->animation, ch->animation.input_symbol, shade.weak);
+        crumb->weaken = paint_frames(ctx, memos[0], characters[i], "weaken", final, &shade.weaken, &p->weaken_len);
+        crumb->flash = paint_frames(ctx, memos[1], characters[i], "flash", final, &shade.flash, &p->flash_len);
+        crumb->strengthen =
+            paint_frames(ctx, memos[2], characters[i], "strengthen", final, &shade.strengthen, &p->strengthen_len);
+        if (!crumb->weaken || !crumb->flash || !crumb->strengthen) rc = -1;
+        for (size_t k = 0; k < DUST_FRAMES; k++) crumb->dust[k] = shade.dust[rng_choice_index(&ctx->rng, 3)];
+        overlay_rest(&p->stage, overlay_cell(&p->stage, crumb->home.column, crumb->home.row), (uint32_t)i + 1,
+                   crumb->look);
+        p->column_first[crumb->home.column + 1]++;
+        p->falling[i] = (uint32_t)i;
+    }
+    shade_free(&shade);
+    for (size_t k = 0; k < 3; k++) framemo_free(memos[k]);
+    if (rc != 0) return rc;
+    for (size_t c = 0; c < columns; c++) p->column_first[c + 1] += p->column_first[c];
+    for (size_t i = 0; i < n; i++) {
+        // pile_top counts the column's characters here; it starts over below.
+        size_t column = (size_t)p->crumbs[i].home.column;
+        p->by_column[p->column_first[column] + p->pile_top[column]++] = (uint32_t)i;
+    }
+    memset(p->pile_top, 0, columns * sizeof(uint32_t));
+    rng_shuffle(&ctx->rng, p->falling, n, sizeof(uint32_t));
+    for (size_t i = 0; i < n; i++) {
+        CharId id = t->input_characters[i];
+        size_t low = 0;
+        size_t high = n;
+        while (high - low > 1) {
+            size_t middle = (low + high) / 2;
+            if (characters[middle] <= id) low = middle;
+            else high = middle;
+        }
+        p->rising[i] = (uint32_t)low;
+    }
+    rng_shuffle(&ctx->rng, p->rising, n, sizeof(uint32_t));
+    return 0;
+}
+
+static void groups_push(CrumbGroups *g, size_t first, size_t end) {
+    if (first == end) return;
+    if (g->len == g->cap) {
+        size_t cap = g->cap ? g->cap * 2 : 64;
+        CrumbGroup *grown = realloc(g->items, cap * sizeof(CrumbGroup));
+        if (!grown) out_of_memory();
+        g->items = grown;
+        g->cap = cap;
+    }
+    g->items[g->len++] = (CrumbGroup){first, end, 0};
+}
+
+// Falling characters are on the layer above those still in place.
+static uint32_t loose_rank(const CrumblePaint *p, uint32_t i) {
+    return (uint32_t)p->n + i + 1;
+}
+
+static uint32_t home_cell(const CrumblePaint *p, uint32_t i) {
+    return overlay_cell(&p->stage, p->crumbs[i].home.column, p->crumbs[i].home.row);
+}
+
+static void pile_add(CrumblePaint *p, uint32_t i, int64_t bottom) {
+    int64_t column = p->crumbs[i].home.column;
+    const uint32_t *list = p->by_column + p->column_first[column];
+    uint32_t at = 0;
+    while (list[at] != i) at++;
+    p->piled[i] = true;
+    uint32_t cell = overlay_cell(&p->stage, column, bottom);
+    if (at >= p->pile_top[column]) {
+        p->pile_top[column] = at + 1;
+        overlay_rest(&p->stage, cell, loose_rank(p, i), p->crumbs[i].dust[DUST_FRAMES - 1]);
+    }
+}
+
+static void pile_take(CrumblePaint *p, uint32_t i, int64_t bottom) {
+    int64_t column = p->crumbs[i].home.column;
+    const uint32_t *list = p->by_column + p->column_first[column];
+    uint32_t top = p->pile_top[column];
+    p->piled[i] = false;
+    if (list[top - 1] != i) return;
+    while (top && !p->piled[list[top - 1]]) top--;
+    p->pile_top[column] = top;
+    uint32_t cell = overlay_cell(&p->stage, column, bottom);
+    if (top) {
+        overlay_rest(&p->stage, cell, loose_rank(p, list[top - 1]), p->crumbs[list[top - 1]].dust[DUST_FRAMES - 1]);
+    } else {
+        overlay_rest(&p->stage, cell, 0, 0);
+    }
+}
+
+// The dust a falling character shows follows the distance it has come, as
+// step_synced_scene works it out.
+static size_t dust_at(const Flight *f, size_t i) {
+    double travelled = f->factor[i] * f->total[i];
+    double total = f->total[i] > 1.0 ? f->total[i] : 1.0;
+    double remaining = f->total[i] - travelled;
+    if (remaining < 1.0) remaining = 1.0;
+    double reached = total - remaining;
+    if (reached < 1.0) reached = 1.0;
+    int64_t at = py_round_half_even((double)(DUST_FRAMES - 1) * (reached / total));
+    return at < 0 ? 0 : at > DUST_FRAMES - 1 ? DUST_FRAMES - 1 : (size_t)at;
+}
+
+static void paint_falling(CrumblePaint *p, int64_t bottom) {
+    Flight *f = &p->fall;
+    flight_advance(f);
+    for (size_t k = f->len; k-- > 0;) {
+        uint32_t i = f->tag[k];
+        if (flight_over(f, k)) {
+            pile_add(p, i, bottom);
+            flight_remove(f, k);
+        } else {
+            overlay_move(&p->stage, overlay_cell(&p->stage, f->column[k], f->row[k]), loose_rank(p, i),
+                       p->crumbs[i].dust[dust_at(f, k)]);
+        }
+    }
+    CrumbGroups *g = &p->weakening;
+    size_t life = p->weaken_len * SCENE_DURATION;
+    for (size_t k = g->head; k < g->len; k++) {
+        CrumbGroup *group = &g->items[k];
+        size_t age = ++group->age;
+        if (age == life) {
+            // Weakened: it comes loose where it is and falls from the next tick.
+            for (size_t at = group->first; at < group->end; at++) {
+                uint32_t i = p->falling[at];
+                const Crumb *crumb = &p->crumbs[i];
+                uint32_t cell = home_cell(p, i);
+                Coord to = coord_new(crumb->home.column, bottom);
+                // A pile may already lie where a character of the bottom row was.
+                if (cell != OVERLAY_NOWHERE && p->stage.rest[cell].rank == i + 1) overlay_rest(&p->stage, cell, 0, 0);
+                overlay_move(&p->stage, cell, loose_rank(p, i), crumb->dust[0]);
+                if (flight_launch(f, i, crumb->home, to, to, 0.65) != 0) out_of_memory();
+            }
+            g->head = k + 1;
+        } else if ((age - 1) % SCENE_DURATION == 0) {
+            for (size_t at = group->first; at < group->end; at++) {
+                uint32_t i = p->falling[at];
+                uint32_t cell = home_cell(p, i);
+                if (cell != OVERLAY_NOWHERE && p->stage.rest[cell].rank <= i + 1) {
+                    overlay_rest(&p->stage, cell, i + 1, p->crumbs[i].weaken[(age - 1) / SCENE_DURATION].visual);
+                }
+            }
+        }
+    }
+}
+
+static void paint_rising(CrumblePaint *p, int64_t top) {
+    Flight *f = &p->rise;
+    flight_advance(f);
+    for (size_t k = f->len; k-- > 0;) {
+        uint32_t i = f->tag[k];
+        uint32_t cell = overlay_cell(&p->stage, f->column[k], f->row[k]);
+        uint32_t rank = loose_rank(p, i);
+        VisualHandle look = p->crumbs[i].dust[DUST_FRAMES - 1];
+        overlay_move(&p->stage, cell, rank, look);
+        if (flight_over(f, k)) {
+            uint32_t rest = overlay_cell(&p->stage, p->crumbs[i].home.column, top);
+            if (rest != OVERLAY_NOWHERE && p->stage.rest[rest].rank < rank) overlay_rest(&p->stage, rest, rank, look);
+            flight_remove(f, k);
+        }
+    }
+}
+
+static void paint_returning(CrumblePaint *p) {
+    Flight *f = &p->home;
+    flight_advance(f);
+    size_t before = p->arrived_len;
+    for (size_t k = f->len; k-- > 0;) {
+        uint32_t i = f->tag[k];
+        if (flight_over(f, k)) {
+            p->arrived[p->arrived_len++] = i;
+            flight_remove(f, k);
+        } else {
+            overlay_move(&p->stage, overlay_cell(&p->stage, f->column[k], f->row[k]), loose_rank(p, i),
+                       p->crumbs[i].dust[DUST_FRAMES - 1]);
+        }
+    }
+    groups_push(&p->flashing, before, p->arrived_len);
+    // The strengthening list starts on the tick the flash ends, and its first
+    // look then lasts one tick more than the others.
+    CrumbGroups *g = &p->flashing;
+    size_t flash = p->flash_len * SCENE_DURATION;
+    size_t life = flash + p->strengthen_len * SCENE_DURATION;
+    for (size_t k = g->head; k < g->len; k++) {
+        CrumbGroup *group = &g->items[k];
+        size_t age = ++group->age;
+        if (age == life) g->head = k + 1;
+        bool flashes = age < flash;
+        size_t since = flashes ? age : age - flash;
+        size_t at = since ? (since - 1) / SCENE_DURATION : 0;
+        if (flashes ? (since - 1) % SCENE_DURATION != 0
+                    : since != 0 && (since == 1 || (since - 1) % SCENE_DURATION != 0)) continue;
+        for (size_t c = group->first; c < group->end; c++) {
+            uint32_t i = p->arrived[c];
+            const Crumb *crumb = &p->crumbs[i];
+            overlay_rest(&p->stage, home_cell(p, i), loose_rank(p, i),
+                       (flashes ? crumb->flash : crumb->strengthen)[at].visual);
+        }
+    }
+}
+
+static const char *paint_next_frame(Crumble *st, EngineCtx *ctx) {
+    CrumblePaint *p = st->paint;
+    const Canvas *canvas = &ctx->terminal.canvas;
+    bool active = p->weakening.head < p->weakening.len || p->fall.len || p->rise.len || p->home.len ||
+                  p->flashing.head < p->flashing.len;
+    switch (st->stage) {
+        case CRUMBLE_FALLING:
+            if (p->falling_head < p->n) {
+                if (st->fall_delay == 0) {
+                    size_t count = (size_t)rng_randint(&ctx->rng, 1, st->fall_group_maxsize);
+                    size_t left = p->n - p->falling_head;
+                    size_t first = p->falling_head;
+                    p->falling_head += count < left ? count : left;
+                    groups_push(&p->weakening, first, p->falling_head);
+                    active = true;
+                    st->fall_delay = rng_randint(&ctx->rng, st->min_fall_delay, st->max_fall_delay);
+                    if (rng_randint(&ctx->rng, 1, 10) > 4) {
+                        st->fall_group_maxsize += 1;
+                        st->min_fall_delay = st->min_fall_delay > 1 ? st->min_fall_delay - 1 : 0;
+                        st->max_fall_delay = st->max_fall_delay > 1 ? st->max_fall_delay - 1 : 0;
+                    }
+                } else {
+                    st->fall_delay -= 1;
+                }
+            }
+            if (p->falling_head == p->n && !active) st->stage = CRUMBLE_VACUUMING;
+            paint_falling(p, canvas->bottom);
+            break;
+        case CRUMBLE_VACUUMING:
+            if (p->rising_head < p->n) {
+                int64_t count = rng_randint(&ctx->rng, 3, 10);
+                for (; count > 0 && p->rising_head < p->n; count--) {
+                    uint32_t i = p->rising[p->rising_head++];
+                    int64_t column = p->crumbs[i].home.column;
+                    pile_take(p, i, canvas->bottom);
+                    if (flight_launch(&p->rise, i, coord_new(column, canvas->bottom), coord_new(column, canvas->top),
+                                      coord_new(canvas->center_column, canvas->center_row), 1.0) != 0) {
+                        out_of_memory();
+                    }
+                    active = true;
+                }
+            }
+            if (!active) st->stage = CRUMBLE_RESETTING;
+            paint_rising(p, canvas->top);
+            break;
+        case CRUMBLE_RESETTING:
+            if (!st->reset) {
+                for (size_t i = 0; i < p->n; i++) {
+                    Coord home = p->crumbs[i].home;
+                    if (flight_launch(&p->home, (uint32_t)i, coord_new(home.column, canvas->top), home, home, 1.0) !=
+                        0) {
+                        out_of_memory();
+                    }
+                }
+                for (int64_t column = canvas->left; column <= canvas->right; column++) {
+                    overlay_rest(&p->stage, overlay_cell(&p->stage, column, canvas->top), 0, 0);
+                }
+                st->reset = true;
+                active = p->n > 0;
+            }
+            if (!active) st->stage = CRUMBLE_COMPLETE;
+            paint_returning(p);
+            break;
+        case CRUMBLE_COMPLETE:
+            return NULL;
+    }
+    overlay_show(&p->stage);
+    return engine_frame(ctx);
+}
+
 static int crumble_build(Effect *self, EngineCtx *ctx) {
     Crumble *st = self->state;
     CrumbleConfig *cfg = &st->config;
@@ -167,7 +633,11 @@ static int crumble_build(Effect *self, EngineCtx *ctx) {
     memset(&no_ease, 0, sizeof(no_ease));
 
     int rc = 0;
-    for (size_t i = 0; i < characters_len && rc == 0; i++) {
+    bool painted = paint_possible(ctx, characters, characters_len);
+    if (painted) {
+        rc = paint_build(st, ctx, &final_gradient_mapping, characters, characters_len);
+    }
+    for (size_t i = 0; i < characters_len && rc == 0 && !painted; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
         Coord input_coord = ch->input_coord;
@@ -503,13 +973,14 @@ static int crumble_build(Effect *self, EngineCtx *ctx) {
         return -1;
     }
 
-    rng_shuffle(&ctx->rng, st->pending.items, st->pending.len, sizeof(CharId));
+    if (!painted) rng_shuffle(&ctx->rng, st->pending.items, st->pending.len, sizeof(CharId));
     st->fall_delay = 12;
     st->max_fall_delay = 12;
     st->min_fall_delay = 9;
     st->reset = false;
     st->fall_group_maxsize = 1;
     st->stage = CRUMBLE_FALLING;
+    if (painted) return 0;
     for (size_t i = 0; i < ctx->terminal.input_characters_len; i++) {
         idvec_push(&st->unvacuumed, ctx->terminal.input_characters[i]);
     }
@@ -519,6 +990,9 @@ static int crumble_build(Effect *self, EngineCtx *ctx) {
 
 static const char *crumble_next_frame(Effect *self, EngineCtx *ctx) {
     Crumble *st = self->state;
+    if (st->paint) {
+        return paint_next_frame(st, ctx);
+    }
     if (st->stage != CRUMBLE_COMPLETE) {
         switch (st->stage) {
             case CRUMBLE_FALLING:
@@ -593,6 +1067,7 @@ static void crumble_destroy(Effect *self) {
     if (!st) {
         return;
     }
+    paint_free(st->paint);
     idvec_free(&st->pending);
     idvec_free(&st->unvacuumed);
     free(st->character_final_color_map);

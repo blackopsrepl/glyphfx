@@ -7,11 +7,7 @@
 #include "utils/strtab.h"
 
 static OrdEntry *om_arr(OrdMap *m) {
-    return m->heap ? m->heap : m->inline_entries;
-}
-
-static const OrdEntry *om_carr(const OrdMap *m) {
-    return m->heap ? m->heap : m->inline_entries;
+    return m->cap > OM_INLINE ? m->at.heap : &m->at.one;
 }
 
 // FNV-1a's low bits correlate for short numeric keys ("0".."706" in rings), so
@@ -37,11 +33,11 @@ static size_t om_idx_cap(size_t n) {
 // The index table lives in the tail of the heap block, behind the entry array,
 // sized for the block's full entry capacity.
 static uint32_t *om_index(const OrdMap *m) {
-    return (uint32_t *)((const char *)m->heap + m->cap * sizeof(OrdEntry));
+    return (uint32_t *)((const char *)m->at.heap + m->cap * sizeof(OrdEntry));
 }
 
 static void om_index_put(uint32_t *idx, size_t idx_cap, const OrdEntry *a, size_t slot) {
-    size_t i = (size_t)om_probe_hash(a[slot].hash) & (idx_cap - 1);
+    size_t i = (size_t)om_probe_hash(strtab_interned_hash(a[slot].key)) & (idx_cap - 1);
     while (idx[i] != 0) {
         i = (i + 1) & (idx_cap - 1);
     }
@@ -52,7 +48,7 @@ static void om_index_put(uint32_t *idx, size_t idx_cap, const OrdEntry *a, size_
 // om_slot's footprint and costs the small-map path more than the big-map path
 // saves. Indexed lookups are rare relative to linear ones.
 __attribute__((noinline)) static long om_slot_indexed(const OrdMap *m, const char *key, uint64_t h) {
-    const OrdEntry *a = om_carr(m);
+    const OrdEntry *a = om_entries(m);
     size_t idx_cap = om_idx_cap(m->len);
     size_t mask = idx_cap - 1;
     size_t i = (size_t)om_probe_hash(h) & mask;
@@ -63,7 +59,7 @@ __attribute__((noinline)) static long om_slot_indexed(const OrdMap *m, const cha
             return -1;
         }
         const OrdEntry *e = &a[s - 1];
-        if (e->hash == h && strcmp(e->key, key) == 0) {
+        if (strtab_interned_hash(e->key) == h && strcmp(e->key, key) == 0) {
             return (long)(s - 1);
         }
         i = (i + 1) & mask;
@@ -81,18 +77,13 @@ static void om_index_rebuild(OrdMap *m) {
 }
 
 void om_init(OrdMap *m) {
-    m->heap = NULL;
     m->len = 0;
     m->cap = OM_INLINE;
 }
 
 void om_free(OrdMap *m) {
-    free(m->heap);
+    if (m->cap > OM_INLINE) free(m->at.heap);
     om_init(m);
-}
-
-size_t om_len(const OrdMap *m) {
-    return m->len;
 }
 
 long om_slot(const OrdMap *m, const char *key) {
@@ -102,16 +93,16 @@ long om_slot(const OrdMap *m, const char *key) {
     if (interned) {
         return om_slot_interned(m, interned);
     }
-    const OrdEntry *a = om_carr(m);
+    const OrdEntry *a = om_entries(m);
     uint64_t h = str_hash64(key);
-    // len alone gates the index: the inline buffer holds OM_INLINE entries, so
+    // len alone gates the index: the inline storage holds OM_INLINE entries, so
     // any map this large already lives on the heap. The hint keeps the linear
     // scan (the overwhelmingly common case) first in layout.
     if (__builtin_expect(m->len >= OM_INDEX_MIN, 0)) {
         return om_slot_indexed(m, key, h);
     }
     for (size_t i = 0; i < m->len; i++) {
-        if (a[i].hash == h && strcmp(a[i].key, key) == 0) {
+        if (strtab_interned_hash(a[i].key) == h && strcmp(a[i].key, key) == 0) {
             return (long)i;
         }
     }
@@ -123,7 +114,7 @@ bool om_contains(const OrdMap *m, const char *key) {
 }
 
 long om_slot_interned(const OrdMap *m, const char *key) {
-    const OrdEntry *a = om_carr(m);
+    const OrdEntry *a = om_entries(m);
     if (__builtin_expect(m->len >= OM_INDEX_MIN, 0)) {
         size_t mask = om_idx_cap(m->len) - 1;
         size_t i = (size_t)om_probe_hash(strtab_interned_hash(key)) & mask;
@@ -139,9 +130,9 @@ long om_slot_interned(const OrdMap *m, const char *key) {
             i = (i + 1) & mask;
         }
     }
-    for (size_t i = 0; i < m->len; i++) {
-        if (a[i].key == key) {
-            return (long)i;
+    for (const OrdEntry *e = a, *end = a + m->len; e != end; e++) {
+        if (e->key == key) {
+            return (long)(e - a);
         }
     }
     return -1;
@@ -149,12 +140,12 @@ long om_slot_interned(const OrdMap *m, const char *key) {
 
 void *om_get_interned(const OrdMap *m, const char *key) {
     long slot = om_slot_interned(m, key);
-    return slot < 0 ? NULL : om_carr(m)[slot].value;
+    return slot < 0 ? NULL : om_entries(m)[slot].value;
 }
 
 void *om_get(const OrdMap *m, const char *key) {
     long slot = om_slot(m, key);
-    return slot < 0 ? NULL : om_carr(m)[slot].value;
+    return slot < 0 ? NULL : om_entries(m)[slot].value;
 }
 
 void om_insert(OrdMap *m, const char *key, void *value) {
@@ -176,29 +167,21 @@ void om_insert_interned(OrdMap *m, const char *interned, void *value) {
         return;
     }
     if (m->len == m->cap) {
-        size_t cap = m->cap ? m->cap * 2 : OM_INLINE;
+        if (m->cap > UINT32_MAX / 2) return;
+        uint32_t cap = m->cap > OM_INLINE ? m->cap * 2 : 4;
         // The block carries the index tail behind the entries, sized for the
         // full capacity, so enabling the index later costs no reallocation.
-        size_t bytes = cap * sizeof(OrdEntry) + om_idx_cap(cap) * sizeof(uint32_t);
-        if (m->heap) {
-            OrdEntry *grown = realloc(m->heap, bytes);
-            if (!grown) {
-                return;
-            }
-            m->heap = grown;
-        } else {
-            OrdEntry *grown = malloc(bytes);
-            if (!grown) {
-                return;
-            }
-            memcpy(grown, m->inline_entries, m->len * sizeof(OrdEntry));
-            m->heap = grown;
+        size_t index = cap >= OM_INDEX_MIN ? om_idx_cap(cap) * sizeof(uint32_t) : 0;
+        OrdEntry *grown = realloc(m->cap > OM_INLINE ? m->at.heap : NULL, cap * sizeof(OrdEntry) + index);
+        if (!grown) {
+            return;
         }
+        if (m->cap <= OM_INLINE && m->len) grown[0] = m->at.one;
+        m->at.heap = grown;
         m->cap = cap;
     }
     OrdEntry *a = om_arr(m);
-    a[m->len].key = (char *)interned;
-    a[m->len].hash = strtab_interned_hash(interned);
+    a[m->len].key = interned;
     a[m->len].value = value;
     m->len++;
     if (m->len >= OM_INDEX_MIN) {
@@ -216,14 +199,6 @@ void om_set_at(OrdMap *m, size_t slot, void *value) {
     if (slot < m->len) {
         om_arr(m)[slot].value = value;
     }
-}
-
-const char *om_key_at(const OrdMap *m, size_t slot) {
-    return slot < m->len ? om_carr(m)[slot].key : NULL;
-}
-
-void *om_value_at(const OrdMap *m, size_t slot) {
-    return slot < m->len ? om_carr(m)[slot].value : NULL;
 }
 
 void om_clear(OrdMap *m) {

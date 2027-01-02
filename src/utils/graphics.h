@@ -60,7 +60,7 @@ void gradient_free(Gradient *g);
 // Returns the color for a fraction, or NULL when the fraction is outside [0,1].
 const Color *gradient_get_color_at_fraction(const Gradient *g, double fraction);
 
-// Insertion-ordered Coord -> Color mapping over a rectangle.
+// Coord -> Color mapping over a rectangle.
 typedef struct {
     int64_t min_row;
     int64_t min_column;
@@ -68,7 +68,6 @@ typedef struct {
     size_t height;
     bool column_major;
     Color *colors;
-    Coord *order;
     size_t len;
 } CoordColorMap;
 

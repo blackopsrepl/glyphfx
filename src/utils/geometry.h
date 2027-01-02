@@ -32,6 +32,9 @@ void coordvec_push(CoordVec *v, Coord c);
 void coordvec_free(CoordVec *v);
 
 CoordVec find_coords_on_circle(Coord origin, int64_t radius, int64_t coords_limit, bool unique);
+// The rows a circle of find_coords_in_circle covers at column x: center.row
+// minus to plus the returned offset.
+int64_t circle_row_offset(Coord center, int64_t diameter, int64_t x);
 CoordVec find_coords_in_circle(Coord center, int64_t diameter);
 CoordVec find_coords_in_rect(Coord origin, int64_t distance);
 CoordVec find_coords_on_rect(Coord origin, int64_t half_width, int64_t half_height);

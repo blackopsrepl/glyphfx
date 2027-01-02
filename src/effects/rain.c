@@ -7,24 +7,23 @@
 #include "effects/registry.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/cell_groups.h"
+#include "engine/fliers.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 #include "utils/strtab.h"
-#include "utils/utf8.h"
-
-typedef struct {
-    int64_t row;
-    CharId *items;
-    size_t len;
-} RainRowGroup;
 
 typedef struct {
     RainConfig config;
-    CharId *pending;
+    Fliers drops;
+    Frame *frames;
+    FrameMemo **fades;  // by rain colour: the fades from it, by symbol and final colour
+    uint32_t *order;    // the drops by row, lowest first
+    size_t *row_ends;   // in order
+    size_t rows_len;
+    size_t rows_head;
+    uint32_t *pending;  // what is left of the current row
     size_t pending_len;
-    RainRowGroup *groups;
-    size_t groups_len;
-    size_t groups_head;
 } Rain;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -121,17 +120,124 @@ static ColorPair rain_final_colors(EngineCtx *ctx, CoordColorMap *mapping, bool 
     return fc;
 }
 
-static void rain_stable_sort_by_row(CharId *ids, size_t n, const Arena *arena) {
-    for (size_t i = 1; i < n; i++) {
-        CharId key = ids[i];
-        int64_t key_row = arena->items[key].input_coord.row;
-        size_t j = i;
-        while (j > 0 && arena->items[ids[j - 1]].input_coord.row > key_row) {
-            ids[j] = ids[j - 1];
-            j--;
+// The character's fade from the drop's colour to its own. Frames depend only on
+// the two colours and the symbol unless the input's colours come into it.
+static int rain_fade(Rain *st, EngineCtx *ctx, CoordColorMap *mapping, CharId id, size_t drop, FrameRun *out) {
+    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    ExistingColorHandling handling = ctx->terminal.config.existing_color_handling;
+    bool dynamic = handling == EXISTING_COLOR_DYNAMIC;
+    bool shared = !dynamic && !(handling == EXISTING_COLOR_ALWAYS && ch->uses_input_preexisting_colors);
+    ColorPair final_colors = rain_final_colors(ctx, mapping, dynamic, id);
+    Color raindrop_color = st->config.rain_colors.items[drop];
+    if (shared) {
+        const FrameRun *known = framemo_get_run(st->fades[drop], ch->input_symbol, final_colors.fg);
+        if (known) {
+            *out = *known;
+            return 0;
         }
-        ids[j] = key;
     }
+    Easing no_ease;
+    memset(&no_ease, 0, sizeof(no_ease));
+    const char *name = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease, "",
+                                           ch->uses_input_preexisting_colors);
+    Scene *scene = name ? (Scene *)om_get(&ch->animation.scenes, name) : NULL;
+    if (!scene) return -1;
+    int rc = 0;
+    if (final_colors.has_fg || final_colors.has_bg) {
+        Color fg_stops[2] = {raindrop_color, final_colors.fg};
+        Color bg_stops[2] = {raindrop_color, final_colors.bg};
+        Gradient fg = {NULL, 0};
+        Gradient bg = {NULL, 0};
+        const char *symbols[1] = {ch->input_symbol};
+        if ((final_colors.has_fg && gradient_with_steps(fg_stops, 2, 7, false, &fg) != 0) ||
+            (final_colors.has_bg && gradient_with_steps(bg_stops, 2, 7, false, &bg) != 0) ||
+            scene_apply_gradient_to_symbols(scene, symbols, 1, 3, final_colors.has_fg ? &fg : NULL,
+                                            final_colors.has_bg ? &bg : NULL) != 0) {
+            rc = -1;
+        }
+        gradient_free(&fg);
+        gradient_free(&bg);
+    } else {
+        VisualParams vp;
+        memset(&vp, 0, sizeof(vp));
+        vp.has_colors = true;
+        rc = scene_add_frame(scene, ch->input_symbol, 3, &vp);
+    }
+    if (rc == 0 && shared) rc = framemo_put(st->fades[drop], ch->input_symbol, final_colors.fg, scene);
+    *out = scene_frame_run(scene);
+    return rc;
+}
+
+typedef struct {
+    const RainConfig *config;
+    const Gradient *final;
+} RainShades;
+
+static int rain_shades(const void *source, size_t pair, Gradient *out) {
+    const RainShades *s = source;
+    Color stops[] = {s->config->rain_colors.items[pair / s->final->len],
+                     s->final->spectrum[pair % s->final->len]};
+    return gradient_with_steps(stops, 2, 7, false, out);
+}
+
+// A fade depends only on the two colours and symbol. Keep the frames
+// stable for the flight calendar as the table of shared looks grows.
+static int shared_drops(Rain *st, EngineCtx *ctx, TextGradient *map, const CharId *ids, size_t n) {
+    Terminal *t = &ctx->terminal;
+    const RainConfig *cfg = &st->config;
+    size_t colors = map->gradient->len;
+    RainShades shades = {cfg, map->gradient};
+    LookRuns runs;
+    int rc = group_runs_init(&runs, t, 8, colors * cfg->rain_colors.len, rain_shades, &shades);
+    SymbolId *symbols = strtab_handles(cfg->rain_symbols.items, cfg->rain_symbols.len);
+    st->frames = calloc(n + 1, 8 * sizeof(Frame));
+    if (!symbols || !st->frames) rc = -1;
+    for (size_t i = 0; i < n && !rc; i++) {
+        EffectCharacter *ch = &t->arena.items[ids[i]];
+        size_t drop = rng_choice_index(&ctx->rng, cfg->rain_colors.len);
+        size_t symbol = rng_choice_index(&ctx->rng, cfg->rain_symbols.len);
+        VisualHandle look = cell_look(t, symbols[symbol], &cfg->rain_colors.items[drop]);
+        size_t end = text_gradient_at(map, ch->input_coord);
+        uint32_t first;
+        if (end == SIZE_MAX || group_runs_get(&runs, ch->animation.input_symbol, drop * colors + end, look, &first)) {
+            rc = -1;
+            break;
+        }
+        Frame *frames = st->frames + first;
+        if (!frames->duration) {
+            for (size_t k = 0; k < 8; k++) frames[k] = (Frame){runs.looks[first + k], 3};
+        }
+        double speed = rng_uniform(&ctx->rng, cfg->movement_speed.start, cfg->movement_speed.end);
+        rc = fliers_add(&st->drops, ids[i], coord_new(ch->input_coord.column, t->canvas.top), speed, look,
+                        (FrameRun){frames, 8, 24});
+    }
+    free(symbols);
+    group_runs_free(&runs);
+    return rc;
+}
+
+static int rain_build_drops(Rain *st, EngineCtx *ctx, CoordColorMap *mapping, const CharId *characters, size_t n) {
+    const RainConfig *cfg = &st->config;
+    SymbolId *symbols = strtab_handles(cfg->rain_symbols.items, cfg->rain_symbols.len);
+    int rc = symbols ? 0 : -1;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        EffectCharacter *ch = &ctx->terminal.arena.items[characters[i]];
+        size_t drop = rng_choice_index(&ctx->rng, cfg->rain_colors.len);
+        size_t symbol = rng_choice_index(&ctx->rng, cfg->rain_symbols.len);
+        ColorPair colors;
+        memset(&colors, 0, sizeof(colors));
+        colors.has_fg = true;
+        colors.fg = cfg->rain_colors.items[drop];
+        animation_set_appearance_symbol(&ch->animation, ch->uses_input_preexisting_colors, symbols[symbol], &colors);
+        FrameRun fade;
+        rc = rain_fade(st, ctx, mapping, characters[i], drop, &fade);
+        if (rc != 0) break;
+        double speed = rng_uniform(&ctx->rng, cfg->movement_speed.start, cfg->movement_speed.end);
+        rc = fliers_add(&st->drops, characters[i], coord_new(ch->input_coord.column, ctx->terminal.canvas.top),
+                        speed, ch->animation.current_visual, fade);
+    }
+    free(symbols);
+    return rc;
 }
 
 static int rain_build(Effect *self, EngineCtx *ctx) {
@@ -144,8 +250,12 @@ static int rain_build(Effect *self, EngineCtx *ctx) {
                      &final_gradient) != 0) {
         return -1;
     }
-    CoordColorMap mapping;
-    if (gradient_build_coordinate_color_mapping(&final_gradient, ctx->terminal.canvas.text_bottom,
+    CoordColorMap mapping = {0};
+    TextGradient map = {0};
+    bool shared = cells_wear_looks(&ctx->terminal) &&
+                  final_gradient.len && cfg->rain_colors.len <= 1024 / final_gradient.len &&
+                  !text_gradient_init(&map, &final_gradient, &ctx->terminal.canvas, cfg->final_gradient_direction);
+    if (!shared && gradient_build_coordinate_color_mapping(&final_gradient, ctx->terminal.canvas.text_bottom,
                                                 ctx->terminal.canvas.text_top, ctx->terminal.canvas.text_left,
                                                 ctx->terminal.canvas.text_right,
                                                 cfg->final_gradient_direction, &mapping) != 0) {
@@ -153,176 +263,34 @@ static int rain_build(Effect *self, EngineCtx *ctx) {
         return -1;
     }
 
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
-
     size_t n = 0;
     CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
-    st->pending = malloc((n ? n : 1) * sizeof(CharId));
-
-    int64_t canvas_top = ctx->terminal.canvas.top;
-
-    Easing no_ease;
-    memset(&no_ease, 0, sizeof(no_ease));
-
-    int rc = 0;
-    size_t pending_count = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
-        CharId id = characters[i];
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
-        Coord input_coord = ch->input_coord;
-        bool uses_pre = ch->uses_input_preexisting_colors;
-        const char *input_symbol = ch->input_symbol;
-
-        Color raindrop_color = cfg->rain_colors.items[rng_choice_index(&ctx->rng, cfg->rain_colors.len)];
-
-        ch = &ctx->terminal.arena.items[id];
-        const char *rain_scene_id = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease,
-                                                        "", uses_pre);
-        Scene *rain_scene = (Scene *)om_get(&ch->animation.scenes, rain_scene_id);
-
-        const char *rain_symbol = cfg->rain_symbols.items[rng_choice_index(&ctx->rng, cfg->rain_symbols.len)];
-        VisualParams rain_vp;
-        memset(&rain_vp, 0, sizeof(rain_vp));
-        rain_vp.has_colors = true;
-        rain_vp.colors.has_fg = true;
-        rain_vp.colors.fg = raindrop_color;
-        if (scene_add_frame(rain_scene, rain_symbol, 1, &rain_vp) != 0) {
-            rc = -1;
-            break;
-        }
-
-        ch = &ctx->terminal.arena.items[id];
-        const char *fade_scene_id = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease,
-                                                        "", uses_pre);
-        Scene *fade_scene = (Scene *)om_get(&ch->animation.scenes, fade_scene_id);
-        ColorPair final_colors = rain_final_colors(ctx, &mapping, dynamic, id);
-        const char *symbols[1] = {input_symbol};
-
-        if (dynamic) {
-            Gradient fg_grad;
-            Gradient bg_grad;
-            bool has_fg_grad = false;
-            bool has_bg_grad = false;
-            if (final_colors.has_fg) {
-                Color stops[2] = {raindrop_color, final_colors.fg};
-                if (gradient_with_steps(stops, 2, 7, false, &fg_grad) == 0) {
-                    has_fg_grad = true;
-                } else {
-                    rc = -1;
-                }
-            }
-            if (rc == 0 && final_colors.has_bg) {
-                Color stops[2] = {raindrop_color, final_colors.bg};
-                if (gradient_with_steps(stops, 2, 7, false, &bg_grad) == 0) {
-                    has_bg_grad = true;
-                } else {
-                    rc = -1;
-                }
-            }
-            if (rc == 0 && (has_fg_grad || has_bg_grad)) {
-                if (scene_apply_gradient_to_symbols(fade_scene, symbols, 1, 3, has_fg_grad ? &fg_grad : NULL,
-                                                    has_bg_grad ? &bg_grad : NULL) != 0) {
-                    rc = -1;
-                }
-            } else if (rc == 0) {
-                VisualParams vp;
-                memset(&vp, 0, sizeof(vp));
-                vp.has_colors = true;
-                if (scene_add_frame(fade_scene, input_symbol, 3, &vp) != 0) {
-                    rc = -1;
-                }
-            }
-            if (has_fg_grad) {
-                gradient_free(&fg_grad);
-            }
-            if (has_bg_grad) {
-                gradient_free(&bg_grad);
-            }
-        } else {
-            Color stops[2] = {raindrop_color, final_colors.fg};
-            Gradient raindrop_gradient;
-            if (gradient_with_steps(stops, 2, 7, false, &raindrop_gradient) != 0) {
-                rc = -1;
-            } else {
-                if (scene_apply_gradient_to_symbols(fade_scene, symbols, 1, 3, &raindrop_gradient, NULL) != 0) {
-                    rc = -1;
-                }
-                gradient_free(&raindrop_gradient);
-            }
-        }
-
-        if (rc == 0) {
-            engine_activate_scene(ctx, self, id, rain_scene_id);
-
-            double speed = rng_uniform(&ctx->rng, cfg->movement_speed.start, cfg->movement_speed.end);
-            motion_set_coordinate(&ctx->terminal.arena.items[id].motion, coord_new(input_coord.column, canvas_top));
-            const char *path_id = NULL;
-            if (motion_new_path(&ctx->terminal.arena.items[id].motion, speed, true, cfg->movement_easing, false, 0,
-                                0, false, "", &path_id) != 0) {
-                rc = -1;
-                break;
-            }
-            Path *p = (Path *)om_get(&ctx->terminal.arena.items[id].motion.paths, path_id);
-            Waypoint wp;
-            memset(&wp, 0, sizeof(wp));
-            if (path_new_waypoint(p, input_coord, NULL, 0, "", &wp) != 0) {
-                waypoint_free(&wp);
-                rc = -1;
-                break;
-            }
-            waypoint_free(&wp);
-
-            CallerKey caller;
-            memset(&caller, 0, sizeof(caller));
-            caller.kind = CALLER_PATH;
-            caller.id = path_id;
-            EventAction activate_fade;
-            memset(&activate_fade, 0, sizeof(activate_fade));
-            activate_fade.kind = ACTION_ACTIVATE_SCENE;
-            activate_fade.id = fade_scene_id;
-            if (engine_register_event(ctx, id, EVENT_PATH_COMPLETE, &caller, &activate_fade) != 0) {
-                rc = -1;
-                break;
-            }
-
-            engine_activate_path(ctx, self, id, path_id);
-            st->pending[pending_count++] = id;
-        }
+    st->order = malloc((n + 1) * sizeof(uint32_t));
+    st->row_ends = malloc((n + 1) * sizeof(size_t));
+    st->pending = malloc((n + 1) * sizeof(uint32_t));
+    if (!shared) st->fades = calloc(cfg->rain_colors.len + 1, sizeof(FrameMemo *));
+    int rc = characters && st->order && st->row_ends && st->pending && (shared || st->fades) ? 0 : -1;
+    for (size_t i = 0; !shared && i < cfg->rain_colors.len && rc == 0; i++) {
+        st->fades[i] = framemo_new();
+        if (!st->fades[i]) rc = -1;
     }
-
-    st->pending_len = pending_count;
-
     if (rc == 0) {
-        CharId *sorted = malloc((pending_count ? pending_count : 1) * sizeof(CharId));
-        for (size_t i = 0; i < pending_count; i++) {
-            sorted[i] = st->pending[i];
-        }
-        rain_stable_sort_by_row(sorted, pending_count, &ctx->terminal.arena);
+        rc = fliers_init(&st->drops, &ctx->terminal, n, cfg->movement_easing, FLIER_SCENE_ON_LANDING, false);
+    }
+    if (rc == 0) rc = shared ? shared_drops(st, ctx, &map, characters, n)
+                              : rain_build_drops(st, ctx, &mapping, characters, n);
+    text_gradient_free(&map);
 
-        size_t group_cap = 0;
-        size_t gi = 0;
-        while (gi < pending_count) {
-            int64_t row = ctx->terminal.arena.items[sorted[gi]].input_coord.row;
-            size_t end = gi + 1;
-            while (end < pending_count && ctx->terminal.arena.items[sorted[end]].input_coord.row == row) {
-                end++;
-            }
-            if (st->groups_len == group_cap) {
-                group_cap = group_cap ? group_cap * 2 : 8;
-                st->groups = realloc(st->groups, group_cap * sizeof(RainRowGroup));
-            }
-            RainRowGroup *group = &st->groups[st->groups_len++];
-            group->row = row;
-            group->len = end - gi;
-            group->items = malloc(group->len * sizeof(CharId));
-            for (size_t k = 0; k < group->len; k++) {
-                group->items[k] = sorted[gi + k];
-            }
-            gi = end;
-        }
-        free(sorted);
-        st->pending_len = 0;
+    // The characters come top row first: the rows in turn, each in its order.
+    size_t used = 0;
+    for (size_t end = n; end > 0 && rc == 0;) {
+        int64_t row = ctx->terminal.arena.items[characters[end - 1]].input_coord.row;
+        size_t first = end - 1;
+        while (first > 0 && ctx->terminal.arena.items[characters[first - 1]].input_coord.row == row) first--;
+        for (size_t i = first; i < end; i++) st->order[used++] = (uint32_t)i;
+        st->row_ends[st->rows_len++] = used;
+        end = first;
     }
 
     free(characters);
@@ -333,33 +301,25 @@ static int rain_build(Effect *self, EngineCtx *ctx) {
 
 static const char *rain_next_frame(Effect *self, EngineCtx *ctx) {
     Rain *st = self->state;
-    if (st->groups_head < st->groups_len || !ac_is_empty(&ctx->active_characters) || st->pending_len > 0) {
-        if (st->pending_len == 0 && st->groups_head < st->groups_len) {
-            RainRowGroup *group = &st->groups[st->groups_head++];
-            for (size_t i = 0; i < group->len; i++) {
-                st->pending[i] = group->items[i];
-            }
-            st->pending_len = group->len;
-        }
-        if (st->pending_len > 0) {
-            int64_t count = rng_randint(&ctx->rng, 1, 2);
-            for (int64_t i = 0; i < count; i++) {
-                if (st->pending_len == 0) {
-                    break;
-                }
-                int64_t index = rng_randint(&ctx->rng, 0, (int64_t)st->pending_len - 1);
-                CharId id = st->pending[index];
-                memmove(&st->pending[index], &st->pending[index + 1],
-                        (st->pending_len - (size_t)index - 1) * sizeof(CharId));
-                st->pending_len--;
-                terminal_set_character_visibility(&ctx->terminal, id, true);
-                ac_insert(&ctx->active_characters, id);
-            }
-        }
-        engine_update(ctx, self);
-        return engine_frame(ctx);
+    if (st->pending_len == 0 && st->rows_head < st->rows_len) {
+        size_t first = st->rows_head ? st->row_ends[st->rows_head - 1] : 0;
+        st->pending_len = st->row_ends[st->rows_head++] - first;
+        memcpy(st->pending, st->order + first, st->pending_len * sizeof(uint32_t));
     }
-    return NULL;
+    if (st->pending_len == 0 && !fliers_busy(&st->drops)) {
+        return NULL;
+    }
+    if (st->pending_len > 0) {
+        int64_t count = rng_randint(&ctx->rng, 1, 2);
+        for (int64_t i = 0; i < count && st->pending_len > 0; i++) {
+            size_t index = (size_t)rng_randint(&ctx->rng, 0, (int64_t)st->pending_len - 1);
+            fliers_launch(&st->drops, st->pending[index]);
+            st->pending_len--;
+            memmove(&st->pending[index], &st->pending[index + 1], (st->pending_len - index) * sizeof(uint32_t));
+        }
+    }
+    fliers_tick(&st->drops);
+    return engine_frame(ctx);
 }
 
 static void rain_destroy(Effect *self) {
@@ -367,11 +327,15 @@ static void rain_destroy(Effect *self) {
     if (!st) {
         return;
     }
-    free(st->pending);
-    for (size_t i = st->groups_head; i < st->groups_len; i++) {
-        free(st->groups[i].items);
+    fliers_free(&st->drops);
+    for (size_t i = 0; st->fades && i < st->config.rain_colors.len; i++) {
+        framemo_free(st->fades[i]);
     }
-    free(st->groups);
+    free(st->fades);
+    free(st->frames);
+    free(st->order);
+    free(st->row_ends);
+    free(st->pending);
     free(st);
     free(self);
 }

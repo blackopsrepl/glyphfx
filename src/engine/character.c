@@ -5,19 +5,18 @@
 
 #include "utils/strtab.h"
 
+void character_template(EffectCharacter *fresh, const char *symbol) {
+    memset(fresh, 0, sizeof(*fresh));
+    fresh->input_symbol = strtab_intern(symbol);
+    motion_init(&fresh->motion, coord_new(0, 0));
+    animation_init(&fresh->animation, fresh->input_symbol);
+    fresh->animation.render_id = -1;
+}
+
 void character_init(EffectCharacter *ch, uint32_t character_id, const char *symbol, int64_t column, int64_t row) {
-    memset(ch, 0, sizeof(*ch));
-    ch->character_id = character_id;
-    ch->input_symbol = strtab_intern(symbol);
-    ch->input_coord = coord_new(column, row);
-    motion_init(&ch->motion, coord_new(column, row));
-    ch->motion.render_id = (int32_t)character_id;
-    ch->north = CHAR_ID_NONE;
-    ch->east = CHAR_ID_NONE;
-    ch->south = CHAR_ID_NONE;
-    ch->west = CHAR_ID_NONE;
-    animation_init(&ch->animation, ch->input_symbol);
-    ch->animation.render_id = (int32_t)character_id;
+    EffectCharacter fresh;
+    character_template(&fresh, symbol);
+    character_copy(ch, &fresh, character_id, column, row);
 }
 
 void character_free(EffectCharacter *ch) {
@@ -49,6 +48,17 @@ void arena_free(Arena *a) {
     }
     free(a->items);
     arena_init(a);
+}
+
+void arena_reserve(Arena *a, size_t n) {
+    if (n <= a->cap - a->len || n > SIZE_MAX / sizeof(EffectCharacter) - a->len) {
+        return;
+    }
+    EffectCharacter *grown = realloc(a->items, (a->len + n) * sizeof(EffectCharacter));
+    if (grown) {
+        a->items = grown;
+        a->cap = a->len + n;
+    }
 }
 
 CharId arena_alloc(Arena *a) {

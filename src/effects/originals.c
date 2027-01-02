@@ -91,8 +91,7 @@ Color orig_ramp(const Color *stops, size_t n, double t) {
     return orig_mix(&stops[i], &stops[i + 1], s - (double)i);
 }
 
-void orig_look(EngineCtx *ctx, CharId id, SymbolId symbol, const Color *fg, const Color *bg) {
-    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+static ColorPair color_pair(const Color *fg, const Color *bg) {
     ColorPair colors;
     memset(&colors, 0, sizeof(colors));
     if (fg) {
@@ -103,7 +102,27 @@ void orig_look(EngineCtx *ctx, CharId id, SymbolId symbol, const Color *fg, cons
         colors.has_bg = true;
         colors.bg = *bg;
     }
+    return colors;
+}
+
+void orig_look(EngineCtx *ctx, CharId id, SymbolId symbol, const Color *fg, const Color *bg) {
+    EffectCharacter *ch = &ctx->terminal.arena.items[id];
+    ColorPair colors = color_pair(fg, bg);
     animation_set_appearance_symbol(&ch->animation, ch->uses_input_preexisting_colors, symbol, &colors);
+}
+
+bool orig_looks_shared(const EngineCtx *ctx) {
+    return ctx->terminal.config.existing_color_handling != EXISTING_COLOR_ALWAYS;
+}
+
+VisualHandle orig_visual(const EngineCtx *ctx, SymbolId symbol, const Color *fg, const Color *bg) {
+    ColorPair colors = color_pair(fg, bg);
+    return visual_make_appearance_symbol(symbol, &colors, false, ctx->terminal.config.no_color,
+                                         ctx->terminal.config.xterm_colors);
+}
+
+void orig_show(EngineCtx *ctx, CharId id, VisualHandle visual) {
+    animation_show_visual(&ctx->terminal.arena.items[id].animation, visual);
 }
 
 SymbolId orig_input_symbol(const EngineCtx *ctx, CharId id) {
@@ -127,9 +146,14 @@ void orig_place(EngineCtx *ctx, CharId id, Coord coord) {
     EffectCharacter *ch = &ctx->terminal.arena.items[id];
     Coord cur = ch->motion.current_coord;
     if (cur.column != coord.column || cur.row != coord.row) {
-        motion_set_coordinate(&ch->motion, coord);
+        // motion_set_coordinate without its care for paths: an original has none.
+        ch->motion.current_coord = coord;
+        renderer_move(id, coord);
     }
-    terminal_set_character_visibility(&ctx->terminal, id, canvas_coord_is_in_canvas(&ctx->terminal.canvas, coord));
+    bool inside = canvas_coord_is_in_canvas(&ctx->terminal.canvas, coord);
+    if (ch->is_visible != inside) {
+        terminal_set_character_visibility(&ctx->terminal, id, inside);
+    }
 }
 
 void orig_hide(EngineCtx *ctx, CharId id) {

@@ -96,6 +96,8 @@ static void check_colorshift_sharing(void) {
     term.canvas_width = 3;
     term.canvas_height = 1;
     term.ignore_terminal_dimensions = true;
+    // Otherwise the effect paints the grid and the characters have no scenes.
+    term.existing_color_handling = EXISTING_COLOR_DYNAMIC;
     PreprocessError err;
     CHECK_EQ_INT(engine_ctx_init(&ctx, "aaa", &term, rng_seeded(1),
                                  clock_virtual_with_frame_rate(30), &err), 0);

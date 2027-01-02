@@ -15,10 +15,12 @@
 #include "engine/ctx.h"
 #include "utils/pycompat.h"
 #include "engine/motion.h"
+#include "engine/stage.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/geometry.h"
 #include "utils/graphics.h"
+#include "utils/strtab.h"
 
 typedef struct {
     CharId *items;
@@ -41,6 +43,53 @@ typedef struct {
     size_t cap;
 } BubbleVec;
 
+// A bubble drawn on the stage: only its anchor follows a path.
+typedef struct {
+    Glide anchor;
+    Spot at;
+    size_t first;  // its members, `count` of them
+    size_t count;
+    int64_t radius;
+    int64_t lowest_row;
+    int64_t moves;
+    bool anchored;  // the path is over
+    bool placed;    // its members are where `at` puts them
+    bool touching;  // one of them is on the lowest row
+    bool landed;
+} Raft;
+
+typedef struct {
+    const LookRun *final;
+    union {
+        VisualHandle look;
+        const LookRun *sheen;  // under --rainbow, started at `turn`
+    } in;
+    Coord home;
+    double arm[2];  // from the anchor
+    Spot at;
+    uint32_t cell;
+    uint32_t character_id;
+    uint32_t turn;
+} RaftMember;
+
+typedef enum { DROP_OUT, DROP_HOME, DROP_STILL } DropLeg;
+
+// A character of a popped bubble.
+typedef struct {
+    Glide path;
+    const LookRun *final;
+    Coord home;
+    int64_t popped;  // the tick of its first pop frame
+    uint32_t cell;
+    uint32_t character_id;
+    uint32_t layer;
+    DropLeg leg;
+} Drop;
+
+#define POP_TICKS 9
+#define FINAL_TICKS 6
+#define SHEEN_TICKS 4
+
 typedef struct {
     BubblesConfig config;
     BubbleVec bubbles;
@@ -50,6 +99,21 @@ typedef struct {
     bool *final_present;
     size_t map_len;
     int64_t steps_since_last_bubble;
+    // Without input colours to respect, bubbles are drawn on a stage and no
+    // character runs in the engine.
+    bool staged;
+    Stage stage;
+    EaseCurve fall_curve, out_curve, home_curve;
+    LookRuns finals, sheens;
+    VisualHandle pop_looks[2];
+    Raft *rafts;
+    size_t rafts_len;
+    size_t rafts_next;
+    size_t *afloat;  // rafts in the air, in launch order
+    size_t afloat_len;
+    RaftMember *members;
+    Drop *drops;
+    size_t drops_len;
 } Bubbles;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -400,6 +464,226 @@ static void bubble_move(Bubbles *st, EngineCtx *ctx, Effect *self, Bubble *bubbl
     }
 }
 
+static void raft_place(Bubbles *st, EngineCtx *ctx, Raft *raft, bool draw) {
+    double centre[2] = {(double)raft->at.column, (double)raft->at.row};
+    Stage *s = &st->stage;
+    bool rainbow = st->config.rainbow;
+    RaftMember *members = &st->members[raft->first];
+    size_t n = raft->count;
+    if (!raft->placed) {
+        bool touching = false;
+        for (size_t i = 0; i < n; i++) {
+            members[i].at = spot_on_circle(centre, members[i].arm);
+            members[i].cell = stage_cell(s, members[i].at.column, members[i].at.row);
+            touching |= members[i].at.row == raft->lowest_row;
+        }
+        raft->touching = touching;
+        raft->placed = true;
+    }
+    for (size_t i = 0; i < n && draw; i++) {
+        const RaftMember *m = &members[i];
+        VisualHandle look = m->in.look;
+        if (rainbow) {
+            size_t turn = m->turn + (size_t)((raft->moves - 1) / SHEEN_TICKS);
+            look = m->in.sheen->looks[turn % m->in.sheen->len];
+        }
+        stage_put(s, m->cell, stage_rank(1, m->character_id), look);
+    }
+    raft->landed = raft->touching;
+    if (st->config.pop_condition == POP_ANYWHERE && rng_random(&ctx->rng) < 0.002) raft->landed = true;
+}
+
+// Draws the same random numbers as the per-character build, in its order.
+static int raft_build(Bubbles *st, EngineCtx *ctx, Raft *raft, Coord origin) {
+    const BubblesConfig *cfg = &st->config;
+    const Terminal *t = &ctx->terminal;
+    RaftMember *members = &st->members[raft->first];
+    size_t n = raft->count;
+    raft->radius = (int64_t)n / 5 < 1 ? 1 : (int64_t)n / 5;
+    raft->lowest_row = t->canvas.bottom;
+    if (cfg->pop_condition == POP_ROW) {
+        raft->lowest_row = members[0].home.row;
+        for (size_t i = 1; i < n; i++) {
+            if (members[i].home.row < raft->lowest_row) raft->lowest_row = members[i].home.row;
+        }
+    }
+    double angle_step = 2.0 * M_PI / (double)(int64_t)n;
+    for (size_t i = 0; i < n; i++) {
+        double angle = angle_step * (double)i;
+        members[i].arm[0] = (double)raft->radius * cos(angle);
+        members[i].arm[1] = (double)raft->radius * sin(angle);
+    }
+    raft->at = (Spot){(int32_t)origin.column, (int32_t)origin.row};
+    raft_place(st, ctx, raft, false);
+    raft->landed = false;
+    int64_t column = rng_randint(&ctx->rng, t->canvas.left, t->canvas.right);
+    glide_start(&raft->anchor, &st->fall_curve, cfg->bubble_speed, origin, coord_new(column, raft->lowest_row));
+    if (cfg->rainbow) {
+        // Each character starts from the list as its predecessors left it turned.
+        size_t len = st->rainbow_gradient.len;
+        size_t turn = 0;
+        size_t offset = 0;
+        for (size_t i = 0; i < n; i++) {
+            SymbolId symbol = strtab_interned_handle(t->arena.items[members[i].character_id].input_symbol);
+            const Color *any = &st->rainbow_gradient.spectrum[0];
+            const LookRun *sheen = stage_runs_find(&st->sheens, symbol, any, any);
+            if (!sheen) sheen = stage_runs_add(&st->sheens, symbol, any, any, st->rainbow_gradient.spectrum, len);
+            if (!sheen) return -1;
+            members[i].in.sheen = sheen;
+            members[i].turn = (uint32_t)turn;
+            offset = (offset + 2) % len;
+            turn = (turn + offset) % len;
+        }
+    } else {
+        const Color *color = &cfg->bubble_colors.items[rng_choice_index(&ctx->rng, cfg->bubble_colors.len)];
+        for (size_t i = 0; i < n; i++) {
+            const EffectCharacter *ch = &t->arena.items[members[i].character_id];
+            members[i].in.look = look_of(t, strtab_interned_handle(ch->input_symbol), color);
+        }
+    }
+    return 0;
+}
+
+static int bubbles_build_staged(Bubbles *st, EngineCtx *ctx, const CoordColorMap *mapping, size_t n) {
+    const BubblesConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
+    st->staged = true;
+    ease_curve_init(&st->fall_curve, easing_named(EASE_LINEAR));
+    ease_curve_init(&st->out_curve, easing_named(EASE_OUT_EXPO));
+    ease_curve_init(&st->home_curve, easing_named(EASE_IN_OUT_EXPO));
+    stage_runs_init(&st->finals, t);
+    stage_runs_init(&st->sheens, t);
+    st->pop_looks[0] = look_of(t, strtab_handle("*"), &cfg->pop_color);
+    st->pop_looks[1] = look_of(t, strtab_handle("'"), &cfg->pop_color);
+    st->members = malloc((n + 1) * sizeof(RaftMember));
+    st->drops = malloc((n + 1) * sizeof(Drop));
+    st->rafts = calloc(n + 1, sizeof(Raft));
+    st->afloat = malloc((n + 1) * sizeof(size_t));
+    if (!st->members || !st->drops || !st->rafts || !st->afloat || stage_init(&st->stage, t, n) != 0) return -1;
+
+    int rc = 0;
+    size_t len = 0;
+    CharIdGrouping rows = terminal_get_characters_grouped(t, character_filter_default(), CG_ROW_BOTTOM_TO_TOP);
+    for (size_t r = 0; r < rows.len; r++) {
+        for (size_t k = 0; k < rows.buckets[r].len && rc == 0; k++) {
+            CharId id = rows.buckets[r].items[k];
+            const EffectCharacter *ch = &t->arena.items[id];
+            RaftMember *m = &st->members[len++];
+            const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+            Color final;
+            memset(&final, 0, sizeof(final));
+            if (mapped) final = *mapped;
+            m->final = stage_runs_fade(&st->finals, strtab_interned_handle(ch->input_symbol), &cfg->pop_color, &final, 8);
+            if (!m->final) rc = -1;
+            m->home = ch->input_coord;
+            m->character_id = (uint32_t)id;  // the arena slot until the bubble is built
+        }
+    }
+    charidgrouping_free(&rows);
+    for (size_t first = 0; first < len && rc == 0;) {
+        size_t left = len - first;
+        Raft *raft = &st->rafts[st->rafts_len++];
+        raft->first = first;
+        raft->count = left < 5 ? left : (size_t)rng_randint(&ctx->rng, 5, left < 20 ? (int64_t)left : 20);
+        int64_t column = rng_randint(&ctx->rng, t->canvas.left, t->canvas.right);
+        rc = raft_build(st, ctx, raft, coord_new(column, t->canvas.top + 10));
+        for (size_t i = first; i < first + raft->count; i++) {
+            st->members[i].character_id = t->arena.items[st->members[i].character_id].character_id;
+        }
+        first += raft->count;
+    }
+    return rc;
+}
+
+static void raft_pop(Bubbles *st, const Raft *raft) {
+    CoordVec points = find_coords_on_circle(coord_new(raft->at.column, raft->at.row), raft->radius + 3,
+                                            (int64_t)raft->count, true);
+    for (size_t i = 0; i < raft->count; i++) {
+        const RaftMember *m = &st->members[raft->first + i];
+        Drop *drop = &st->drops[st->drops_len++];
+        drop->final = m->final;
+        drop->home = m->home;
+        drop->popped = st->stage.now;
+        drop->character_id = m->character_id;
+        drop->layer = 1;
+        drop->cell = m->cell;
+        // Points that fell together leave a character without one, where it is.
+        drop->leg = i < points.len ? DROP_OUT : DROP_STILL;
+        if (i < points.len) {
+            glide_start(&drop->path, &st->out_curve, 0.3, coord_new(m->at.column, m->at.row), points.items[i]);
+        }
+    }
+    coordvec_free(&points);
+}
+
+static void drops_fall(Bubbles *st) {
+    Stage *s = &st->stage;
+    for (size_t i = 0; i < st->drops_len;) {
+        Drop *drop = &st->drops[i];
+        if (drop->leg != DROP_STILL) {
+            Spot at = glide_step(&drop->path);
+            drop->cell = stage_cell(s, at.column, at.row);
+            if (glide_over(&drop->path)) {
+                if (drop->leg == DROP_OUT) {
+                    glide_start(&drop->path, &st->home_curve, 0.3, coord_new(at.column, at.row), drop->home);
+                    drop->leg = DROP_HOME;
+                } else {
+                    drop->layer = 0;
+                    drop->leg = DROP_STILL;
+                }
+            }
+        }
+        // The second pop frame's last tick already shows the first final look.
+        int64_t age = s->now - drop->popped;
+        uint32_t rank = stage_rank(drop->layer, drop->character_id);
+        if (age < 2 * POP_TICKS) {
+            VisualHandle look = age < POP_TICKS - 1       ? st->pop_looks[0]
+                                : age < 2 * POP_TICKS - 1 ? st->pop_looks[1]
+                                                          : drop->final->looks[0];
+            stage_put(s, drop->cell, rank, look);
+        } else if (drop->leg != DROP_STILL) {
+            stage_put(s, drop->cell, rank, look_run_at(drop->final, age - 2 * POP_TICKS, FINAL_TICKS));
+        } else {
+            stage_land(s, drop->cell, rank, drop->final, FINAL_TICKS, drop->popped + 2 * POP_TICKS);
+            *drop = st->drops[--st->drops_len];
+            continue;
+        }
+        i++;
+    }
+}
+
+static const char *bubbles_next_staged(Bubbles *st, EngineCtx *ctx) {
+    Stage *s = &st->stage;
+    if (!st->afloat_len && !st->drops_len && !s->fades_len && st->rafts_next == st->rafts_len) return NULL;
+    if (st->rafts_next < st->rafts_len && st->steps_since_last_bubble >= st->config.bubble_delay) {
+        st->afloat[st->afloat_len++] = st->rafts_next++;
+        st->steps_since_last_bubble = 0;
+    }
+    st->steps_since_last_bubble += 1;
+    stage_begin(s);
+    size_t kept = 0;
+    for (size_t i = 0; i < st->afloat_len; i++) {
+        Raft *raft = &st->rafts[st->afloat[i]];
+        if (raft->landed) {
+            raft_pop(st, raft);
+            continue;
+        }
+        st->afloat[kept++] = st->afloat[i];
+        if (!raft->anchored) {
+            Spot at = glide_step(&raft->anchor);
+            raft->placed = at.column == raft->at.column && at.row == raft->at.row;
+            raft->at = at;
+            raft->anchored = glide_over(&raft->anchor);
+        }
+        raft->moves++;
+        raft_place(st, ctx, raft, true);
+    }
+    st->afloat_len = kept;
+    drops_fall(st);
+    stage_end(s);
+    return engine_frame(ctx);
+}
+
 static int bubbles_build(Effect *self, EngineCtx *ctx) {
     Bubbles *st = self->state;
     BubblesConfig *cfg = &st->config;
@@ -423,6 +707,14 @@ static int bubbles_build(Effect *self, EngineCtx *ctx) {
     size_t n = 0;
     CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
+
+    if (ctx->terminal.config.existing_color_handling == EXISTING_COLOR_IGNORE) {
+        int built = bubbles_build_staged(st, ctx, &mapping, n);
+        free(characters);
+        coordcolormap_free(&mapping);
+        gradient_free(&final_gradient);
+        return built;
+    }
 
     size_t arena_len = ctx->terminal.arena.len;
     st->map_len = arena_len;
@@ -651,6 +943,9 @@ static int bubbles_build(Effect *self, EngineCtx *ctx) {
 
 static const char *bubbles_next_frame(Effect *self, EngineCtx *ctx) {
     Bubbles *st = self->state;
+    if (st->staged) {
+        return bubbles_next_staged(st, ctx);
+    }
     if (st->animating_bubbles.len > 0 || !ac_is_empty(&ctx->active_characters) || st->bubbles.len > 0) {
         if (st->bubbles.len > 0 && st->steps_since_last_bubble >= st->config.bubble_delay) {
             Bubble next_bubble = st->bubbles.items[0];
@@ -712,6 +1007,16 @@ static void bubbles_destroy(Effect *self) {
     gradient_free(&st->rainbow_gradient);
     free(st->character_final_color_map);
     free(st->final_present);
+    stage_free(&st->stage);
+    ease_curve_free(&st->fall_curve);
+    ease_curve_free(&st->out_curve);
+    ease_curve_free(&st->home_curve);
+    stage_runs_free(&st->finals);
+    stage_runs_free(&st->sheens);
+    free(st->rafts);
+    free(st->afloat);
+    free(st->members);
+    free(st->drops);
     free(st);
     free(self);
 }

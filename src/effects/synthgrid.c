@@ -1,9 +1,8 @@
 // synthgrid, ported from the reference effects/synthgrid.rs.
 //
-// Grid lines live in a Vec; groups are (group_number, Vec<CharId>) tuples. The
-// SCENE_COMPLETE-driven group tracker is a Vec indexed by group_number,
-// decremented via the CB_UPDATE_GROUP_TRACKER effect callback. Row/column
-// symbols are single symbols; text-generation-symbols is a symbol list.
+// Nothing moves here: the grid lines uncover and cover cells in a fixed order,
+// and a block of text plays its random looks by the age of its group. So no
+// character runs in the engine; the cells are painted.
 #include "effects/synthgrid.h"
 
 #include <stdbool.h>
@@ -13,24 +12,13 @@
 #include <string.h>
 
 #include "effects/registry.h"
-#include "engine/render_log.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
-#include "engine/motion.h"
+#include "engine/looks.h"
 #include "engine/terminal.h"
-#include "utils/easing.h"
 #include "utils/graphics.h"
-#include "utils/ordmap.h"
 #include "utils/pycompat.h"
 #include "utils/strtab.h"
-
-/// Callback id: update_group_tracker(group_number).
-#define CB_UPDATE_GROUP_TRACKER 0u
-
-typedef enum {
-    SG_HORIZONTAL,
-    SG_VERTICAL,
-} SgDirection;
 
 typedef enum {
     SG_GRID_EXPAND,
@@ -39,39 +27,50 @@ typedef enum {
     SG_COMPLETE,
 } SgPhase;
 
+#define DISSOLVE_MIN 15
+#define DISSOLVE_MAX 30
+#define DISSOLVE_TICKS 2  // of each random look; the final one follows for a tick
+
+// A grid line shows its first `shown` cells. Later lines are drawn over
+// earlier ones, and all of them over the text.
 typedef struct {
-    SgDirection direction;
-    CharId *collapsed;
-    size_t collapsed_len;
-    size_t collapsed_cap;
-    CharId *extended;
-    size_t extended_len;
-    size_t extended_cap;
+    bool horizontal;
+    int64_t across;       // its row, or its column
+    VisualHandle *looks;  // from the left, or from the bottom
+    int64_t len;
+    int64_t shown;
 } GridLine;
 
+// A character of a block that no grid line will cover.
 typedef struct {
-    int64_t group_number;
-    CharId *items;
-    size_t len;
-} PendingGroup;
+    uint32_t row, column;
+    size_t looks;    // its random looks' place in SynthGrid.looks
+    uint32_t count;
+    VisualHandle final;
+} BlockCell;
 
 typedef struct {
-    Effect *effect;
+    size_t first, end;  // its cells
+    uint32_t longest;   // the most random looks of any of its characters
+    uint64_t started;   // the frame it appeared in
+} Block;
+
+typedef struct {
     SynthGridConfig config;
-    PendingGroup *pending;
-    size_t pending_len;
-    size_t pending_cap;
     GridLine *lines;
     size_t lines_len;
     size_t lines_cap;
-    int64_t *group_tracker;
-    size_t tracker_len;
-    ColorPair *final_map;
-    bool *final_present;
-    size_t map_len;
+    BlockCell *cells;
+    VisualHandle *looks;
+    size_t looks_len;
+    VisualHandle *finals;  // by canvas position, row after row
+    Block *blocks;
+    size_t blocks_len;
+    size_t next_block;
+    size_t *active;        // the blocks still dissolving
+    size_t active_len;
+    uint64_t frame;
     SgPhase phase;
-    size_t total_group_count;
-    int64_t active_groups;
 } SynthGrid;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -115,19 +114,6 @@ static void push_symbol_default(StringList *list, const char *symbol) {
     list->items[list->len++] = (char *)strtab_intern(symbol);
 }
 
-static void idvec_push(CharId **items, size_t *len, size_t *cap, CharId id) {
-    if (*len == *cap) {
-        size_t next = *cap ? *cap * 2 : 8;
-        CharId *grown = realloc(*items, next * sizeof(CharId));
-        if (!grown) {
-            return;
-        }
-        *items = grown;
-        *cap = next;
-    }
-    (*items)[(*len)++] = id;
-}
-
 static void i64vec_push(int64_t **items, size_t *len, size_t *cap, int64_t v) {
     if (*len == *cap) {
         size_t next = *cap ? *cap * 2 : 8;
@@ -139,43 +125,6 @@ static void i64vec_push(int64_t **items, size_t *len, size_t *cap, int64_t v) {
         *cap = next;
     }
     (*items)[(*len)++] = v;
-}
-
-static void line_push(SynthGrid *st, GridLine line) {
-    if (st->lines_len == st->lines_cap) {
-        size_t next = st->lines_cap ? st->lines_cap * 2 : 8;
-        GridLine *grown = realloc(st->lines, next * sizeof(GridLine));
-        if (!grown) {
-            return;
-        }
-        st->lines = grown;
-        st->lines_cap = next;
-    }
-    st->lines[st->lines_len++] = line;
-}
-
-static void pending_push(SynthGrid *st, PendingGroup group) {
-    if (st->pending_len == st->pending_cap) {
-        size_t next = st->pending_cap ? st->pending_cap * 2 : 8;
-        PendingGroup *grown = realloc(st->pending, next * sizeof(PendingGroup));
-        if (!grown) {
-            return;
-        }
-        st->pending = grown;
-        st->pending_cap = next;
-    }
-    st->pending[st->pending_len++] = group;
-}
-
-static void gridline_free(GridLine *line) {
-    free(line->collapsed);
-    free(line->extended);
-    line->collapsed = NULL;
-    line->collapsed_len = 0;
-    line->collapsed_cap = 0;
-    line->extended = NULL;
-    line->extended_len = 0;
-    line->extended_cap = 0;
 }
 
 void synthgrid_config_defaults(void *cfg_ptr) {
@@ -245,408 +194,259 @@ static int64_t sg_find_even_gap(int64_t dimension) {
     return best;
 }
 
-/// GridLine.__init__ (needs EffectHooks for activate_scene, so lives here).
-static int sg_make_grid_line(SynthGrid *st, EngineCtx *ctx, Effect *effect, Coord origin, SgDirection direction,
-                             const CoordColorMap *grid_gradient_mapping, GridLine *out) {
-    const char *grid_symbol =
-        direction == SG_HORIZONTAL ? st->config.grid_row_symbol : st->config.grid_column_symbol;
-    Easing ease;
-    memset(&ease, 0, sizeof(ease));
-    out->direction = direction;
-    out->collapsed = NULL;
-    out->collapsed_len = 0;
-    out->collapsed_cap = 0;
-    out->extended = NULL;
-    out->extended_len = 0;
-    out->extended_cap = 0;
-
-    int64_t first;
-    int64_t last;
-    bool horizontal = direction == SG_HORIZONTAL;
-    if (horizontal) {
-        first = ctx->terminal.canvas.left;
-        last = ctx->terminal.canvas.right;
-    } else {
-        first = ctx->terminal.canvas.bottom;
-        last = ctx->terminal.canvas.top;
+static int sg_add_line(SynthGrid *st, EngineCtx *ctx, bool horizontal, int64_t across,
+                       const CoordColorMap *mapping) {
+    Terminal *t = &ctx->terminal;
+    if (st->lines_len == st->lines_cap) {
+        size_t next = st->lines_cap ? st->lines_cap * 2 : 8;
+        GridLine *grown = realloc(st->lines, next * sizeof(GridLine));
+        if (!grown) return -1;
+        st->lines = grown;
+        st->lines_cap = next;
     }
-    for (int64_t index = first; index <= last; index++) {
-        if (!horizontal && index >= last) {
-            break;
-        }
-        Coord coord = horizontal ? coord_new(index, origin.row) : coord_new(origin.column, index);
-        CharId id = terminal_add_character(&ctx->terminal, grid_symbol, coord_new(0, 0));
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
-        bool uses_pre = ch->uses_input_preexisting_colors;
-        const char *grid_scn = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, ease, "",
-                                                    uses_pre);
-        const Color *fg = coordcolormap_get(grid_gradient_mapping, coord);
-        Scene *scene =
-            grid_scn ? (Scene *)om_get(&ctx->terminal.arena.items[id].animation.scenes, grid_scn) : NULL;
-        VisualParams vp;
-        memset(&vp, 0, sizeof(vp));
-        vp.has_colors = true;
-        vp.colors.has_fg = true;
+    // A vertical line stops below the top row.
+    int64_t len = horizontal ? t->canvas.right - t->canvas.left + 1 : t->canvas.top - t->canvas.bottom;
+    if (len < 0) len = 0;
+    GridLine *line = &st->lines[st->lines_len];
+    *line = (GridLine){.horizontal = horizontal, .across = across, .len = len};
+    line->looks = malloc(((size_t)len + 1) * sizeof(VisualHandle));
+    if (!line->looks) return -1;
+    st->lines_len++;
+    SymbolId symbol = strtab_handle(horizontal ? st->config.grid_row_symbol : st->config.grid_column_symbol);
+    for (int64_t i = 0; i < len; i++) {
+        Coord coord = horizontal ? coord_new(t->canvas.left + i, across) : coord_new(across, t->canvas.bottom + i);
+        const Color *fg = coordcolormap_get(mapping, coord);
+        ColorPair colors;
+        memset(&colors, 0, sizeof(colors));
+        colors.has_fg = true;
         if (fg) {
-            vp.colors.fg = *fg;
+            colors.fg = *fg;
         }
-        if (!scene || scene_add_frame(scene, grid_symbol, 1, &vp) != 0) {
-            gridline_free(out);
-            return -1;
-        }
-        engine_activate_scene(ctx, effect, id, grid_scn);
-        ctx->terminal.arena.items[id].layer = 2;
-        renderer_layer(id, 2);
-        motion_set_coordinate(&ctx->terminal.arena.items[id].motion, coord);
-        idvec_push(&out->collapsed, &out->collapsed_len, &out->collapsed_cap, id);
+        line->looks[i] = visual_make_appearance_symbol(symbol, &colors, false, t->config.no_color,
+                                                       t->config.xterm_colors);
     }
     return 0;
 }
 
-/// GridLine.extend.
-static void gridline_extend(GridLine *line, EngineCtx *ctx) {
-    size_t count = line->direction == SG_HORIZONTAL ? 3 : 1;
-    for (size_t i = 0; i < count; i++) {
-        if (line->collapsed_len > 0) {
-            CharId next = line->collapsed[0];
-            memmove(line->collapsed, line->collapsed + 1, (line->collapsed_len - 1) * sizeof(CharId));
-            line->collapsed_len--;
-            terminal_set_character_visibility(&ctx->terminal, next, true);
-            idvec_push(&line->extended, &line->extended_len, &line->extended_cap, next);
+static Coord line_coord(const GridLine *line, const Terminal *t, int64_t i) {
+    return line->horizontal ? coord_new(t->canvas.left + i, line->across)
+                            : coord_new(line->across, t->canvas.bottom + i);
+}
+
+// The look of the topmost grid line shown at a position, or 0. With `whole`,
+// as if every line were fully shown.
+static VisualHandle grid_look(const SynthGrid *st, const Terminal *t, Coord coord, bool whole) {
+    for (size_t l = st->lines_len; l-- > 0;) {
+        const GridLine *line = &st->lines[l];
+        if ((line->horizontal ? coord.row : coord.column) != line->across) continue;
+        int64_t i = line->horizontal ? coord.column - t->canvas.left : coord.row - t->canvas.bottom;
+        if (i < (whole ? line->len : line->shown)) return line->looks[i];
+    }
+    return 0;
+}
+
+static VisualHandle *final_at(const SynthGrid *st, const Terminal *t, Coord coord) {
+    return &st->finals[(size_t)(coord.row - 1) * (size_t)t->canvas.right + (size_t)(coord.column - 1)];
+}
+
+// Extends or collapses every line by a step. False when there was none left.
+static bool lines_step(SynthGrid *st, Terminal *t, bool extend) {
+    bool stepped = false;
+    for (size_t l = 0; l < st->lines_len; l++) {
+        GridLine *line = &st->lines[l];
+        int64_t was = line->shown;
+        int64_t step = line->horizontal ? 3 : 1;
+        int64_t now = extend ? was + step : was - step;
+        now = now < 0 ? 0 : now > line->len ? line->len : now;
+        line->shown = now;
+        stepped = stepped || now != was;
+        for (int64_t i = now < was ? now : was; i < (now < was ? was : now); i++) {
+            Coord coord = line_coord(line, t, i);
+            size_t row;
+            size_t column;
+            if (!terminal_cell_at(t, coord, &row, &column)) continue;
+            VisualHandle look = grid_look(st, t, coord, false);
+            // The text appears only once the whole grid is there.
+            if (!look && !extend) look = *final_at(st, t, coord);
+            terminal_paint(t, row, column, look);
         }
     }
+    return stepped;
 }
 
-/// GridLine.collapse.
-static void gridline_collapse(GridLine *line, EngineCtx *ctx) {
-    size_t count = line->direction == SG_HORIZONTAL ? 3 : 1;
-    if (line->collapsed_len == 0) {
-        for (size_t i = 0; i < line->extended_len / 2; i++) {
-            CharId tmp = line->extended[i];
-            line->extended[i] = line->extended[line->extended_len - 1 - i];
-            line->extended[line->extended_len - 1 - i] = tmp;
+// The random looks: every text symbol in every gradient colour, resolved on
+// first use.
+typedef struct {
+    SymbolId *symbols;
+    size_t symbols_len;
+    const Gradient *gradient;
+    VisualHandle *looks;
+} Dissolve;
+
+// What one character shows before its final look. Always draws the same numbers.
+static void draw_looks(SynthGrid *st, Rng *rng, const EffectCharacter *ch, Dissolve *d, uint32_t count) {
+    bool own = look_is_own(ch);
+    VisualHandle *out = st->looks + st->looks_len;
+    Rng local = *rng;
+    for (uint32_t f = 0; f < count; f++) {
+        size_t symbol = rng_choice_index(&local, d->symbols_len);
+        size_t color = rng_choice_index(&local, d->gradient->len);
+        VisualHandle *shared = &d->looks[symbol * d->gradient->len + color];
+        VisualHandle look = *shared;
+        if (!look || own) {
+            look = look_make_fg(ch, d->symbols[symbol], &d->gradient->spectrum[color]);
+            if (!own) *shared = look;
         }
+        out[f] = look;
     }
-    for (size_t i = 0; i < count; i++) {
-        if (line->extended_len > 0) {
-            CharId next = line->extended[0];
-            memmove(line->extended, line->extended + 1, (line->extended_len - 1) * sizeof(CharId));
-            line->extended_len--;
-            terminal_set_character_visibility(&ctx->terminal, next, false);
-            idvec_push(&line->collapsed, &line->collapsed_len, &line->collapsed_cap, next);
-        }
-    }
+    *rng = local;
 }
 
-static bool gridline_is_extended(const GridLine *line) {
-    return line->collapsed_len == 0;
-}
+static void sg_add_block(SynthGrid *st, EngineCtx *ctx, Dissolve *d, const CoordColorMap *mapping, Coord from,
+                         Coord to, size_t *cells_len) {
+    Terminal *t = &ctx->terminal;
+    bool dynamic = t->config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
+    Block block = {.first = *cells_len, .end = *cells_len};
+    for (int64_t row = from.row; row < to.row; row++) {
+        for (int64_t column = from.column; column < to.column; column++) {
+            Coord coord = coord_new(column, row);
+            CharId id = terminal_get_character_by_input_coord(t, coord);
+            if (id == CHAR_ID_NONE) continue;
+            const EffectCharacter *ch = &t->arena.items[id];
+            uint32_t count = (uint32_t)rng_randint(&ctx->rng, DISSOLVE_MIN, DISSOLVE_MAX);
+            draw_looks(st, &ctx->rng, ch, d, count);
+            if (count > block.longest) block.longest = count;
 
-static bool gridline_is_collapsed(const GridLine *line) {
-    return line->extended_len == 0;
-}
-
-static void synthgrid_callback(Effect *self, EngineCtx *ctx, CharId character, const EffectCallback *cb) {
-    (void)ctx;
-    (void)character;
-    SynthGrid *st = self->state;
-    if (cb->id == CB_UPDATE_GROUP_TRACKER) {
-        if (cb->args_len > 0 && cb->args[0].kind == CALLBACK_INT) {
-            int64_t group_number = cb->args[0].i;
-            if (group_number >= 0 && (size_t)group_number < st->tracker_len) {
-                st->group_tracker[group_number] -= 1;
+            ColorPair colors;
+            memset(&colors, 0, sizeof(colors));
+            if (!ch->is_fill_character) {
+                if (dynamic) {
+                    colors.has_fg = ch->animation.has_input_fg;
+                    colors.fg = ch->animation.input_fg_color;
+                    colors.has_bg = ch->animation.has_input_bg;
+                    colors.bg = ch->animation.input_bg_color;
+                } else if (strcmp(ch->input_symbol, " ") != 0) {
+                    const Color *mapped = coordcolormap_get(mapping, coord);
+                    colors.has_fg = true;
+                    if (mapped) {
+                        colors.fg = *mapped;
+                    }
+                }
+            }
+            VisualHandle final = look_make(ch, ch->animation.input_symbol, &colors);
+            *final_at(st, t, coord) = final;
+            size_t y;
+            size_t x;
+            if (terminal_cell_at(t, coord, &y, &x) && !grid_look(st, t, coord, true)) {
+                st->cells[(*cells_len)++] = (BlockCell){(uint32_t)y, (uint32_t)x, st->looks_len, count, final};
+                st->looks_len += count;
             }
         }
     }
+    block.end = *cells_len;
+    if (block.longest) st->blocks[st->blocks_len++] = block;
 }
 
 static int synthgrid_build(Effect *self, EngineCtx *ctx) {
     SynthGrid *st = self->state;
     SynthGridConfig *cfg = &st->config;
-    int rc = 0;
-
-    Gradient grid_gradient;
-    memset(&grid_gradient, 0, sizeof(grid_gradient));
-    if (gradient_new(cfg->grid_gradient_stops.items, cfg->grid_gradient_stops.len, cfg->grid_gradient_steps.items,
-                     cfg->grid_gradient_steps.len, false, false, &grid_gradient) != 0) {
-        return -1;
-    }
-    CoordColorMap grid_mapping;
-    memset(&grid_mapping, 0, sizeof(grid_mapping));
-    if (gradient_build_coordinate_color_mapping(&grid_gradient, 1, ctx->terminal.canvas.top, 1,
-                                                ctx->terminal.canvas.right, cfg->grid_gradient_direction,
-                                                &grid_mapping) != 0) {
-        gradient_free(&grid_gradient);
-        return -1;
-    }
-    Gradient text_gradient;
-    memset(&text_gradient, 0, sizeof(text_gradient));
-    if (gradient_new(cfg->text_gradient_stops.items, cfg->text_gradient_stops.len, cfg->text_gradient_steps.items,
-                     cfg->text_gradient_steps.len, false, false, &text_gradient) != 0) {
-        coordcolormap_free(&grid_mapping);
-        gradient_free(&grid_gradient);
-        return -1;
-    }
-    CoordColorMap text_mapping;
-    memset(&text_mapping, 0, sizeof(text_mapping));
-    if (gradient_build_coordinate_color_mapping(&text_gradient, ctx->terminal.canvas.text_bottom,
-                                                ctx->terminal.canvas.text_top, ctx->terminal.canvas.text_left,
-                                                ctx->terminal.canvas.text_right, cfg->text_gradient_direction,
-                                                &text_mapping) != 0) {
-        gradient_free(&text_gradient);
-        coordcolormap_free(&grid_mapping);
-        gradient_free(&grid_gradient);
-        return -1;
-    }
-
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
-    size_t chars_len = 0;
-    CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &chars_len);
-    st->map_len = ctx->terminal.arena.len;
-    st->final_map = calloc(st->map_len ? st->map_len : 1, sizeof(ColorPair));
-    st->final_present = calloc(st->map_len ? st->map_len : 1, sizeof(bool));
-    for (size_t i = 0; i < chars_len; i++) {
-        CharId id = characters[i];
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
-        ColorPair colors;
-        memset(&colors, 0, sizeof(colors));
-        if (dynamic) {
-            colors.has_fg = ch->animation.has_input_fg;
-            colors.fg = ch->animation.input_fg_color;
-            colors.has_bg = ch->animation.has_input_bg;
-            colors.bg = ch->animation.input_bg_color;
-        } else if (strcmp(ch->input_symbol, " ") != 0) {
-            const Color *mapped = coordcolormap_get(&text_mapping, ch->input_coord);
-            colors.has_fg = true;
-            if (mapped) {
-                colors.fg = *mapped;
-            }
-        }
-        if ((size_t)id < st->map_len) {
-            st->final_map[id] = colors;
-            st->final_present[id] = true;
-        }
-    }
-    free(characters);
-
-    int64_t c_left = ctx->terminal.canvas.left;
-    int64_t c_right = ctx->terminal.canvas.right;
-    int64_t c_bottom = ctx->terminal.canvas.bottom;
-    int64_t c_top = ctx->terminal.canvas.top;
-
-    GridLine line;
-    if (sg_make_grid_line(st, ctx, self, coord_new(c_left, c_bottom), SG_HORIZONTAL, &grid_mapping, &line) != 0) {
-        rc = -1;
-    } else {
-        line_push(st, line);
-        if (sg_make_grid_line(st, ctx, self, coord_new(c_left, c_top), SG_HORIZONTAL, &grid_mapping, &line) != 0) {
-            rc = -1;
-        } else {
-            line_push(st, line);
-            if (sg_make_grid_line(st, ctx, self, coord_new(c_left, c_bottom), SG_VERTICAL, &grid_mapping,
-                                  &line) != 0) {
-                rc = -1;
-            } else {
-                line_push(st, line);
-                if (sg_make_grid_line(st, ctx, self, coord_new(c_right, c_bottom), SG_VERTICAL, &grid_mapping,
-                                      &line) != 0) {
-                    rc = -1;
-                } else {
-                    line_push(st, line);
-                }
-            }
-        }
-    }
-    int64_t row_gap;
-    int64_t column_gap;
-    if (rc == 0) {
-        if (c_top > 2 * c_right) {
-            row_gap = sg_find_even_gap(c_top) + 1;
-            column_gap = row_gap * 2;
-        } else {
-            column_gap = sg_find_even_gap(c_right) + 1;
-            row_gap = py_floor_div(column_gap, 2);
-        }
-    } else {
-        row_gap = 1;
-        column_gap = 1;
-    }
-
+    Terminal *t = &ctx->terminal;
+    int64_t c_left = t->canvas.left;
+    int64_t c_right = t->canvas.right;
+    int64_t c_bottom = t->canvas.bottom;
+    int64_t c_top = t->canvas.top;
     int64_t *row_indexes = NULL;
     size_t row_indexes_len = 0;
     size_t row_indexes_cap = 0;
     int64_t *column_indexes = NULL;
     size_t column_indexes_len = 0;
     size_t column_indexes_cap = 0;
+    Gradient grid_gradient = {NULL, 0};
+    Gradient text_gradient = {NULL, 0};
+    CoordColorMap grid_mapping;
+    CoordColorMap text_mapping;
+    memset(&grid_mapping, 0, sizeof(grid_mapping));
+    memset(&text_mapping, 0, sizeof(text_mapping));
+    Dissolve dissolve = {.symbols_len = cfg->text_generation_symbols.len, .gradient = &text_gradient};
+    int rc = -1;
 
-    if (rc == 0) {
-        // range(bottom + row_gap, top, max(row_gap, 1))
-        int64_t row_step = row_gap > 1 ? row_gap : 1;
-        int64_t row_index = c_bottom + row_gap;
-        while (row_index < c_top) {
-            if (c_top - row_index >= 2) {
-                i64vec_push(&row_indexes, &row_indexes_len, &row_indexes_cap, row_index);
-                if (sg_make_grid_line(st, ctx, self, coord_new(c_left, row_index), SG_HORIZONTAL, &grid_mapping,
-                                      &line) != 0) {
-                    rc = -1;
-                    break;
-                }
-                line_push(st, line);
-            }
-            row_index += row_step;
-        }
+    if (gradient_new(cfg->grid_gradient_stops.items, cfg->grid_gradient_stops.len, cfg->grid_gradient_steps.items,
+                     cfg->grid_gradient_steps.len, false, false, &grid_gradient) != 0 ||
+        gradient_build_coordinate_color_mapping(&grid_gradient, 1, c_top, 1, c_right, cfg->grid_gradient_direction,
+                                                &grid_mapping) != 0 ||
+        gradient_new(cfg->text_gradient_stops.items, cfg->text_gradient_stops.len, cfg->text_gradient_steps.items,
+                     cfg->text_gradient_steps.len, false, false, &text_gradient) != 0 ||
+        gradient_build_coordinate_color_mapping(&text_gradient, t->canvas.text_bottom, t->canvas.text_top,
+                                                t->canvas.text_left, t->canvas.text_right,
+                                                cfg->text_gradient_direction, &text_mapping) != 0) {
+        goto done;
     }
-    if (rc == 0) {
-        // range(left + column_gap, right, max(column_gap, 1))
-        int64_t column_step = column_gap > 1 ? column_gap : 1;
-        int64_t column_index = c_left + column_gap;
-        while (column_index < c_right) {
-            if (c_right - column_index >= 2) {
-                i64vec_push(&column_indexes, &column_indexes_len, &column_indexes_cap, column_index);
-                if (sg_make_grid_line(st, ctx, self, coord_new(column_index, c_bottom), SG_VERTICAL,
-                                      &grid_mapping, &line) != 0) {
-                    rc = -1;
-                    break;
-                }
-                line_push(st, line);
-            }
-            column_index += column_step;
-        }
+    if (sg_add_line(st, ctx, true, c_bottom, &grid_mapping) != 0 ||
+        sg_add_line(st, ctx, true, c_top, &grid_mapping) != 0 ||
+        sg_add_line(st, ctx, false, c_left, &grid_mapping) != 0 ||
+        sg_add_line(st, ctx, false, c_right, &grid_mapping) != 0) {
+        goto done;
     }
-
-    if (rc == 0) {
-        i64vec_push(&row_indexes, &row_indexes_len, &row_indexes_cap, c_top + 1);
-        i64vec_push(&column_indexes, &column_indexes_len, &column_indexes_cap, c_right + 1);
-
-        int64_t prev_row_index = 1;
-        for (size_t ri = 0; ri < row_indexes_len && rc == 0; ri++) {
-            int64_t row_index = row_indexes[ri];
-            int64_t prev_column_index = 1;
-            for (size_t ci = 0; ci < column_indexes_len && rc == 0; ci++) {
-                int64_t column_index = column_indexes[ci];
-                CoordVec coords_in_block;
-                coordvec_init(&coords_in_block);
-                if (row_index == c_top) {
-                    // make sure the top row is included
-                    row_index += 1;
-                }
-                for (int64_t row = prev_row_index; row < row_index; row++) {
-                    for (int64_t column = prev_column_index; column < column_index; column++) {
-                        coordvec_push(&coords_in_block, coord_new(column, row));
-                    }
-                }
-                CharId *characters_in_block = NULL;
-                size_t block_len = 0;
-                size_t block_cap = 0;
-                for (size_t k = 0; k < coords_in_block.len; k++) {
-                    CharId id = terminal_get_character_by_input_coord(&ctx->terminal, coords_in_block.items[k]);
-                    if (id != CHAR_ID_NONE) {
-                        idvec_push(&characters_in_block, &block_len, &block_cap, id);
-                    }
-                }
-                coordvec_free(&coords_in_block);
-                if (block_len > 0) {
-                    PendingGroup group;
-                    group.group_number = (int64_t)st->pending_len;
-                    group.items = characters_in_block;
-                    group.len = block_len;
-                    pending_push(st, group);
-                } else {
-                    free(characters_in_block);
-                }
-                prev_column_index = column_index;
-            }
-            prev_row_index = row_index;
-        }
+    int64_t row_gap;
+    int64_t column_gap;
+    if (c_top > 2 * c_right) {
+        row_gap = sg_find_even_gap(c_top) + 1;
+        column_gap = row_gap * 2;
+    } else {
+        column_gap = sg_find_even_gap(c_right) + 1;
+        row_gap = py_floor_div(column_gap, 2);
     }
-
-    if (rc == 0) {
-        st->tracker_len = st->pending_len;
-        st->group_tracker = calloc(st->tracker_len ? st->tracker_len : 1, sizeof(int64_t));
-        Easing ease;
-        memset(&ease, 0, sizeof(ease));
-        for (size_t g = 0; g < st->pending_len && rc == 0; g++) {
-            PendingGroup *group = &st->pending[g];
-            for (size_t k = 0; k < group->len && rc == 0; k++) {
-                CharId character = group->items[k];
-                EffectCharacter *ch = &ctx->terminal.arena.items[character];
-                const char *input_symbol = ch->input_symbol;
-                bool uses_pre = ch->uses_input_preexisting_colors;
-                const char *dissolve_scn = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false,
-                                                               ease, "", uses_pre);
-                Scene *scene = dissolve_scn
-                                   ? (Scene *)om_get(&ctx->terminal.arena.items[character].animation.scenes,
-                                                     dissolve_scn)
-                                   : NULL;
-                int64_t frame_count = rng_randint(&ctx->rng, 15, 30);
-                for (int64_t f = 0; f < frame_count && rc == 0; f++) {
-                    const char *symbol = cfg->text_generation_symbols
-                                             .items[rng_choice_index(&ctx->rng, cfg->text_generation_symbols.len)];
-                    Color fg = text_gradient.spectrum[rng_choice_index(&ctx->rng, text_gradient.len)];
-                    VisualParams vp;
-                    memset(&vp, 0, sizeof(vp));
-                    vp.has_colors = true;
-                    vp.colors.has_fg = true;
-                    vp.colors.fg = fg;
-                    if (!scene || scene_add_frame(scene, symbol, 2, &vp) != 0) {
-                        rc = -1;
-                    }
-                }
-                ColorPair final_colors;
-                memset(&final_colors, 0, sizeof(final_colors));
-                if ((size_t)character < st->map_len && st->final_present[character]) {
-                    final_colors = st->final_map[character];
-                }
-                if (rc == 0) {
-                    VisualParams fvp;
-                    memset(&fvp, 0, sizeof(fvp));
-                    fvp.has_colors = true;
-                    fvp.colors = final_colors;
-                    if (!scene || scene_add_frame(scene, input_symbol, 1, &fvp) != 0) {
-                        rc = -1;
-                    }
-                }
-                if (rc == 0) {
-                    engine_activate_scene(ctx, self, character, dissolve_scn);
-                    CallerKey caller;
-                    memset(&caller, 0, sizeof(caller));
-                    caller.kind = CALLER_SCENE;
-                    caller.id = dissolve_scn;
-                    EventAction action;
-                    memset(&action, 0, sizeof(action));
-                    action.kind = ACTION_CALLBACK;
-                    action.cb.id = CB_UPDATE_GROUP_TRACKER;
-                    action.cb.args = malloc(sizeof(CallbackValue));
-                    action.cb.args_len = 1;
-                    action.cb.args[0].kind = CALLBACK_INT;
-                    action.cb.args[0].i = group->group_number;
-                    if (engine_register_event(ctx, character, EVENT_SCENE_COMPLETE, &caller, &action) != 0) {
-                        rc = -1;
-                    }
-                    free(action.cb.args);
-                }
-            }
-        }
+    // range(bottom + row_gap, top, max(row_gap, 1))
+    for (int64_t row = c_bottom + row_gap; row < c_top; row += row_gap > 1 ? row_gap : 1) {
+        if (c_top - row < 2) continue;
+        i64vec_push(&row_indexes, &row_indexes_len, &row_indexes_cap, row);
+        if (sg_add_line(st, ctx, true, row, &grid_mapping) != 0) goto done;
     }
-
-    if (rc == 0) {
-        rng_shuffle(&ctx->rng, st->pending, st->pending_len, sizeof(PendingGroup));
-        st->phase = SG_GRID_EXPAND;
-        st->total_group_count = st->pending_len;
-        if (st->total_group_count == 0) {
-            size_t n = 0;
-            CharId *all = terminal_get_characters(&ctx->terminal, &ctx->rng, character_filter_default(),
-                                                  CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
-            for (size_t i = 0; i < n; i++) {
-                terminal_set_character_visibility(&ctx->terminal, all[i], true);
-                ac_insert(&ctx->active_characters, all[i]);
-            }
-            free(all);
-        }
-        st->active_groups = 0;
+    // range(left + column_gap, right, max(column_gap, 1))
+    for (int64_t column = c_left + column_gap; column < c_right; column += column_gap > 1 ? column_gap : 1) {
+        if (c_right - column < 2) continue;
+        i64vec_push(&column_indexes, &column_indexes_len, &column_indexes_cap, column);
+        if (sg_add_line(st, ctx, false, column, &grid_mapping) != 0) goto done;
     }
+    i64vec_push(&row_indexes, &row_indexes_len, &row_indexes_cap, c_top + 1);
+    i64vec_push(&column_indexes, &column_indexes_len, &column_indexes_cap, c_right + 1);
 
+    size_t cells = (size_t)c_top * (size_t)c_right;
+    dissolve.symbols = strtab_handles(cfg->text_generation_symbols.items, dissolve.symbols_len);
+    dissolve.looks = calloc(dissolve.symbols_len * text_gradient.len + 1, sizeof(VisualHandle));
+    st->cells = malloc((cells + 1) * sizeof(BlockCell));
+    st->looks = malloc((cells + 1) * DISSOLVE_MAX * sizeof(VisualHandle));
+    st->finals = calloc(cells + 1, sizeof(VisualHandle));
+    st->blocks = malloc(row_indexes_len * column_indexes_len * sizeof(Block) + 1);
+    st->active = malloc(row_indexes_len * column_indexes_len * sizeof(size_t) + 1);
+    if (!dissolve.symbols || !dissolve.looks || !st->cells || !st->looks || !st->finals || !st->blocks ||
+        !st->active) {
+        goto done;
+    }
+    size_t cells_len = 0;
+    int64_t prev_row_index = 1;
+    for (size_t ri = 0; ri < row_indexes_len; ri++) {
+        int64_t row_index = row_indexes[ri];
+        if (row_index == c_top) {
+            // make sure the top row is included
+            row_index += 1;
+        }
+        int64_t prev_column_index = 1;
+        for (size_t ci = 0; ci < column_indexes_len; ci++) {
+            sg_add_block(st, ctx, &dissolve, &text_mapping, coord_new(prev_column_index, prev_row_index),
+                         coord_new(column_indexes[ci], row_index), &cells_len);
+            prev_column_index = column_indexes[ci];
+        }
+        prev_row_index = row_index;
+    }
+    rng_shuffle(&ctx->rng, st->blocks, st->blocks_len, sizeof(Block));
+    st->phase = SG_GRID_EXPAND;
+    terminal_take_grid(t);
+    rc = 0;
+
+done:
+    free(dissolve.symbols);
+    free(dissolve.looks);
     free(row_indexes);
     free(column_indexes);
     coordcolormap_free(&text_mapping);
@@ -656,80 +456,49 @@ static int synthgrid_build(Effect *self, EngineCtx *ctx) {
     return rc;
 }
 
+// Shows the blocks at their age and retires those whose last character is done.
+static void blocks_step(SynthGrid *st, Terminal *t) {
+    const CellPainter painter = cell_painter(t);
+    size_t kept = 0;
+    for (size_t a = 0; a < st->active_len; a++) {
+        const Block *block = &st->blocks[st->active[a]];
+        uint64_t age = st->frame - block->started;
+        if (age % DISSOLVE_TICKS == 0) {
+            uint32_t at = (uint32_t)(age / DISSOLVE_TICKS);
+            for (size_t i = block->first; i < block->end; i++) {
+                const BlockCell *cell = &st->cells[i];
+                if (at > cell->count) continue;
+                VisualHandle look = at < cell->count ? st->looks[cell->looks + at] : cell->final;
+                cell_paint(&painter, cell->row, cell->column, look);
+            }
+        }
+        if (age < (uint64_t)block->longest * DISSOLVE_TICKS) st->active[kept++] = st->active[a];
+    }
+    st->active_len = kept;
+}
+
 static const char *synthgrid_next_frame(Effect *self, EngineCtx *ctx) {
     SynthGrid *st = self->state;
-    if (!(st->pending_len > 0 || !ac_is_empty(&ctx->active_characters) || st->phase != SG_COMPLETE)) {
-        return NULL;
-    }
+    Terminal *t = &ctx->terminal;
+    st->frame++;
     switch (st->phase) {
-        case SG_GRID_EXPAND: {
-            bool all_extended = true;
-            for (size_t i = 0; i < st->lines_len; i++) {
-                if (!gridline_is_extended(&st->lines[i])) {
-                    all_extended = false;
-                    break;
-                }
-            }
-            if (!all_extended) {
-                for (size_t i = 0; i < st->lines_len; i++) {
-                    if (!gridline_is_extended(&st->lines[i])) {
-                        gridline_extend(&st->lines[i], ctx);
-                    }
-                }
-            } else {
-                st->phase = SG_ADD_CHARS;
-            }
+        case SG_GRID_EXPAND:
+            if (!lines_step(st, t, true)) st->phase = SG_ADD_CHARS;
             break;
-        }
-        case SG_ADD_CHARS: {
-            if (st->pending_len > 0 &&
-                (double)st->active_groups < (double)st->total_group_count * st->config.max_active_blocks) {
-                PendingGroup group = st->pending[0];
-                memmove(st->pending, st->pending + 1, (st->pending_len - 1) * sizeof(PendingGroup));
-                st->pending_len--;
-                for (size_t k = 0; k < group.len; k++) {
-                    CharId ch = group.items[k];
-                    terminal_set_character_visibility(&ctx->terminal, ch, true);
-                    ac_insert(&ctx->active_characters, ch);
-                    if (group.group_number >= 0 && (size_t)group.group_number < st->tracker_len) {
-                        st->group_tracker[group.group_number] += 1;
-                    }
-                }
-                free(group.items);
+        case SG_ADD_CHARS:
+            if (st->next_block < st->blocks_len &&
+                (double)st->active_len < (double)st->blocks_len * st->config.max_active_blocks) {
+                st->blocks[st->next_block].started = st->frame;
+                st->active[st->active_len++] = st->next_block++;
             }
-            if (st->pending_len == 0 && ac_is_empty(&ctx->active_characters) && st->active_groups == 0) {
-                st->phase = SG_COLLAPSE;
-            }
+            if (st->active_len == 0 && st->next_block == st->blocks_len) st->phase = SG_COLLAPSE;
+            blocks_step(st, t);
             break;
-        }
-        case SG_COLLAPSE: {
-            bool all_collapsed = true;
-            for (size_t i = 0; i < st->lines_len; i++) {
-                if (!gridline_is_collapsed(&st->lines[i])) {
-                    all_collapsed = false;
-                    break;
-                }
-            }
-            if (!all_collapsed) {
-                for (size_t i = 0; i < st->lines_len; i++) {
-                    if (!gridline_is_collapsed(&st->lines[i])) {
-                        gridline_collapse(&st->lines[i], ctx);
-                    }
-                }
-            } else {
-                st->phase = SG_COMPLETE;
-            }
+        case SG_COLLAPSE:
+            if (!lines_step(st, t, false)) st->phase = SG_COMPLETE;
             break;
-        }
         case SG_COMPLETE:
-            break;
-    }
-    engine_update(ctx, self);
-    st->active_groups = 0;
-    for (size_t i = 0; i < st->tracker_len; i++) {
-        if (st->group_tracker[i] != 0) {
-            st->active_groups += 1;
-        }
+            return NULL;
     }
     return engine_frame(ctx);
 }
@@ -739,23 +508,20 @@ static void synthgrid_destroy(Effect *self) {
     if (!st) {
         return;
     }
-    for (size_t i = 0; i < st->pending_len; i++) {
-        free(st->pending[i].items);
-    }
-    free(st->pending);
     for (size_t i = 0; i < st->lines_len; i++) {
-        gridline_free(&st->lines[i]);
+        free(st->lines[i].looks);
     }
     free(st->lines);
-    free(st->group_tracker);
-    free(st->final_map);
-    free(st->final_present);
+    free(st->cells);
+    free(st->looks);
+    free(st->finals);
+    free(st->blocks);
+    free(st->active);
     free(st);
     free(self);
 }
 
-static const EffectOps SYNTHGRID_OPS = {synthgrid_build, synthgrid_next_frame, synthgrid_destroy,
-                                        synthgrid_callback};
+static const EffectOps SYNTHGRID_OPS = {synthgrid_build, synthgrid_next_frame, synthgrid_destroy, NULL};
 
 Effect *synthgrid_make(const void *cfg) {
     SynthGrid *st = calloc(1, sizeof(SynthGrid));
@@ -766,7 +532,6 @@ Effect *synthgrid_make(const void *cfg) {
         return NULL;
     }
     st->config = *(const SynthGridConfig *)cfg;
-    st->effect = effect;
     effect->ops = &SYNTHGRID_OPS;
     effect->state = st;
     return effect;

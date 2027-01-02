@@ -70,6 +70,9 @@ typedef struct {
     uint32_t id;
     CallbackValue *args;
     size_t args_len;
+    // The effect promises neither to read nor to change any other character's
+    // path, scene or activity, so the engine need not re-examine the whole active set.
+    bool own_character_only;
 } EffectCallback;
 
 typedef enum {
@@ -102,8 +105,8 @@ typedef struct {
 
 typedef struct {
     RegisteredEvent *entries;
-    size_t len;
-    size_t cap;
+    uint32_t len;
+    uint32_t cap;
     uint8_t subscribed;
 } EventHandler;
 

@@ -5,6 +5,7 @@
 #ifndef GLYPHFX_RNG_H
 #define GLYPHFX_RNG_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +41,25 @@ static inline uint64_t rng_next_u64(Rng *rng) {
 static inline double rng_random(Rng *rng) {
     uint64_t v = rng_next_u64(rng) >> 11;
     return (double)v * (1.0 / 9007199254740992.0);  // 1 / 2^53
+}
+
+// rng_random(rng) < chance as an integer compare. The draw is v / 2^53 with v
+// below 2^53, and scaling by 2^53 is exact, so v < ceil(chance * 2^53) decides
+// identically. NaN and non-positive chances give 0: never.
+static inline uint64_t rng_chance_limit(double chance) {
+    if (!(chance > 0.0)) {
+        return 0;
+    }
+    if (chance >= 1.0) {
+        return UINT64_C(1) << 53;
+    }
+    double scaled = chance * 9007199254740992.0;
+    uint64_t whole = (uint64_t)scaled;
+    return whole + ((double)whole < scaled ? 1u : 0u);
+}
+
+static inline bool rng_chance(Rng *rng, uint64_t limit) {
+    return (rng_next_u64(rng) >> 11) < limit;
 }
 
 // The rejection sampler is the parity contract, so it stays scalar; it is

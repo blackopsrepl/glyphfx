@@ -17,11 +17,18 @@ typedef struct {
     SymbolId blank;    // " ", the fill cells' glyph
     Color *row_color;  // per canvas row, indexed from the top
     double *row_light;
+    Color *row_lit;    // the row's colour on glyphs, before mixing the glyph's own
+    Color *row_bg;     // the row's background glow
+    uint8_t *shown;    // per cast member: which constant look it wears
     int64_t rows;
     int64_t fade_start;
     int64_t frame;
     int64_t last_frame;
 } Copper;
+
+// What a cast member wears between lit rows; those looks never change, so
+// putting one on again is a no-op.
+enum { SHOWN_LIT, SHOWN_UNLIT, SHOWN_FINAL };
 
 void copper_config_defaults(void *cfg_ptr) {
     CopperConfig *cfg = cfg_ptr;
@@ -62,7 +69,10 @@ static int copper_build(Effect *self, EngineCtx *ctx) {
     st->blank = strtab_handle(" ");
     st->row_color = calloc((size_t)st->rows + 1, sizeof(Color));
     st->row_light = calloc((size_t)st->rows + 1, sizeof(double));
-    if (!st->row_color || !st->row_light) {
+    st->row_lit = calloc((size_t)st->rows + 1, sizeof(Color));
+    st->row_bg = calloc((size_t)st->rows + 1, sizeof(Color));
+    st->shown = calloc(st->cast.len ? st->cast.len : 1, sizeof(uint8_t));
+    if (!st->row_color || !st->row_light || !st->row_lit || !st->row_bg || !st->shown) {
         return -1;
     }
     // The bars fade out over the last quarter of the bounce, and the settling
@@ -126,22 +136,47 @@ static const char *copper_next_frame(Effect *self, EngineCtx *ctx) {
     const Color *term_bg = &ctx->terminal.config.terminal_background_color;
     const Color white = color_from_rgb(255, 255, 255);
     double sweep = f >= st->fade_start ? sweep_row(st, f) : -1e9;
+    for (int64_t r = 0; r < st->rows; r++) {
+        double v = st->row_light[r];
+        if (v > 0.0) {
+            Color glow = orig_mix(&st->row_color[r], &white, v * 0.4);
+            st->row_lit[r] = orig_mix(&st->row_color[r], &white, 0.5);
+            st->row_bg[r] = orig_mix(term_bg, &glow, 0.6 * v);
+        }
+    }
+    // The cast runs row by row and neighbours mostly share a colour, so the
+    // last mix usually serves the next character too.
+    int64_t mixed_row = -1;
+    Color mixed_base, mixed_fg;
+    memset(&mixed_base, 0, sizeof(mixed_base));
+    memset(&mixed_fg, 0, sizeof(mixed_fg));
     for (size_t i = 0; i < st->cast.len; i++) {
         CharId id = st->cast.ids[i];
         const EffectCharacter *ch = &ctx->terminal.arena.items[id];
         int64_t r = st->rows - ch->input_coord.row;
         double v = st->row_light[r];
         const Color *fin = st->cast.has_final[i] ? &st->cast.final[i] : NULL;
-        const Color *base = ((double)r < sweep) ? fin : &cfg->unlit_color;
+        bool swept = (double)r < sweep;
+        const Color *base = swept ? fin : &cfg->unlit_color;
         if (v <= 0.0) {
-            orig_look(ctx, id, orig_input_symbol(ctx, id), base, NULL);
+            uint8_t want = swept ? SHOWN_FINAL : SHOWN_UNLIT;
+            if (st->shown[i] != want) {
+                orig_look(ctx, id, orig_input_symbol(ctx, id), base, NULL);
+                st->shown[i] = want;
+            }
             continue;
         }
-        Color lit = orig_mix(&st->row_color[r], &white, 0.5);
-        Color fg = base ? orig_mix(base, &lit, v * 0.8) : lit;
-        Color glow = orig_mix(&st->row_color[r], &white, v * 0.4);
-        Color bg = orig_mix(term_bg, &glow, 0.6 * v);
-        orig_look(ctx, id, orig_input_symbol(ctx, id), &fg, &bg);
+        st->shown[i] = SHOWN_LIT;
+        const Color *fg = &st->row_lit[r];
+        if (base) {
+            if (r != mixed_row || memcmp(base, &mixed_base, sizeof(Color)) != 0) {
+                mixed_fg = orig_mix(base, &st->row_lit[r], v * 0.8);
+                mixed_base = *base;
+                mixed_row = r;
+            }
+            fg = &mixed_fg;
+        }
+        orig_look(ctx, id, orig_input_symbol(ctx, id), fg, &st->row_bg[r]);
     }
     for (size_t i = 0; i < st->n_fills; i++) {
         CharId id = st->fills[i];
@@ -151,9 +186,7 @@ static const char *copper_next_frame(Effect *self, EngineCtx *ctx) {
             orig_hide(ctx, id);
             continue;
         }
-        Color glow = orig_mix(&st->row_color[r], &white, v * 0.4);
-        Color bg = orig_mix(term_bg, &glow, 0.6 * v);
-        orig_look(ctx, id, st->blank, NULL, &bg);
+        orig_look(ctx, id, st->blank, NULL, &st->row_bg[r]);
         terminal_set_character_visibility(&ctx->terminal, id, true);
     }
     st->frame++;
@@ -169,6 +202,9 @@ static void copper_destroy(Effect *self) {
     free(st->fills);
     free(st->row_color);
     free(st->row_light);
+    free(st->row_lit);
+    free(st->row_bg);
+    free(st->shown);
     free(st);
     free(self);
 }

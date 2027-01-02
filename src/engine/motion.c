@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "utils/geometry.h"
+#include "engine/motion_batch.h"
 #include "engine/render_log.h"
 #include "utils/pycompat.h"
 #include "utils/strtab.h"
@@ -42,11 +43,6 @@ void segment_copy(Segment *dst, const Segment *src) {
     dst->exit_event_triggered = src->exit_event_triggered;
 }
 
-// Like the engine's other global tables, path construction is serialized by
-// the Rust bridge. Identity outlives a particular malloc address: callbacks can
-// delete a path and allocate a different one at the same address.
-static uint64_t next_path_identity;
-
 static Path *path_new_interned(const char *path_id, double speed, bool has_ease, Easing ease, bool has_layer,
                                int64_t layer, int64_t hold_time, bool loop_) {
     if (speed <= 0.0 || !path_id) {
@@ -56,7 +52,7 @@ static Path *path_new_interned(const char *path_id, double speed, bool has_ease,
     if (!p) {
         return NULL;
     }
-    p->identity = ++next_path_identity;
+    p->mirrored_by = -1;
     p->path_id = (char *)path_id;
     p->speed = speed;
     p->has_ease = has_ease;
@@ -78,6 +74,7 @@ void path_free(Path *p) {
     if (!p) {
         return;
     }
+    path_release(p);
     for (size_t i = 0; i < p->segments_len; i++) {
         segment_free(&p->segments[i]);
     }
@@ -122,7 +119,7 @@ static void path_push_segment(Path *p, Segment seg) {
 }
 
 static void add_waypoint_to_path(Path *p, Waypoint waypoint) {
-    p->geometry_revision++;
+    path_release(p);
     path_push_waypoint(p, waypoint);
     if (p->waypoints_len < 2) {
         return;
@@ -222,7 +219,6 @@ void motion_init(Motion *m, Coord input_coord) {
     memset(m, 0, sizeof(*m));
     om_init(&m->paths);
     m->current_coord = input_coord;
-    m->previous_coord = coord_new(-1, -1);
     m->render_id = -1;
 }
 
@@ -238,6 +234,9 @@ void motion_set_coordinate(Motion *m, Coord coord) {
     m->current_coord = coord;
     if (m->render_id >= 0) {
         renderer_move((CharId)m->render_id, coord);
+    }
+    if (m->active_path) {
+        engine_follow_coordinate(m->render_id, coord);
     }
 }
 
@@ -277,6 +276,12 @@ bool motion_movement_is_complete(const Motion *m) {
 void motion_deactivate_path(Motion *m, const char *path_id) {
     // Active and completed ids are interned: nothing to free.
     if (!path_id || (m->active_path && (m->active_path == path_id || strcmp(m->active_path, path_id) == 0))) {
+        Path *active = m->active_path_slot_valid ? om_value_at(&m->paths, m->active_path_slot)
+                       : m->active_path          ? om_get(&m->paths, m->active_path)
+                                                 : NULL;
+        if (active) {
+            path_release(active);
+        }
         m->active_path = NULL;
         m->active_path_slot_valid = false;
     }

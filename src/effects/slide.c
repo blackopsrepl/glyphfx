@@ -1,12 +1,14 @@
 #include "effects/slide.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "effects/registry.h"
 #include "engine/animation.h"
 #include "engine/ctx.h"
+#include "engine/flock.h"
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 
@@ -26,6 +28,8 @@ typedef struct {
     size_t active_len;
     size_t active_cap;
     int64_t current_gap;
+    bool flocking;  // the characters fly as a flock, not through the engine
+    Flock flock;
 } Slide;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -189,8 +193,17 @@ static int slide_build(Effect *self, EngineCtx *ctx) {
 
     int rc = 0;
 
+    // A scene refuses frames without a duration.
+    st->flocking = cfg->final_gradient_frames > 0 && cfg->final_gradient_frames <= INT32_MAX &&
+                   flock_fits(ctx, ctx->terminal.input_characters, ctx->terminal.input_characters_len,
+                              cfg->movement_speed);
+    if (st->flocking) {
+        rc = flock_init(&st->flock, ctx, &cfg->movement_easing, cfg->final_gradient_stops.items[0],
+                        cfg->final_gradient_frames, false);
+    }
+
     // First pass: build the "input_path" for every character.
-    for (size_t gi = 0; gi < groups.len && rc == 0; gi++) {
+    for (size_t gi = 0; gi < groups.len && rc == 0 && !st->flocking; gi++) {
         CharIdBucket *bucket = &groups.buckets[gi];
         for (size_t k = 0; k < bucket->len && rc == 0; k++) {
             CharId id = bucket->items[k];
@@ -287,6 +300,10 @@ static int slide_build(Effect *self, EngineCtx *ctx) {
             const char *input_symbol = ch->input_symbol;
             bool uses_pre = ch->uses_input_preexisting_colors;
             ColorPair final_colors = slide_final_colors(ctx, &mapping, dynamic, id);
+            if (st->flocking) {
+                rc = flock_dress(&st->flock, ctx, id, &final_colors.fg);
+                continue;
+            }
 
             const char *scene_id = animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease,
                                                        "", uses_pre);
@@ -361,7 +378,8 @@ static void slide_retain_active(Slide *st) {
 static const char *slide_next_frame(Effect *self, EngineCtx *ctx) {
     Slide *st = self->state;
     bool pending_remaining = st->pending_head < st->pending_len;
-    if (pending_remaining || !ac_is_empty(&ctx->active_characters) || st->active_len > 0) {
+    if (pending_remaining || !ac_is_empty(&ctx->active_characters) || st->active_len > 0 ||
+        flock_busy(&st->flock)) {
         if (st->current_gap == st->config.gap && pending_remaining) {
             SlideGroup group = st->pending[st->pending_head];
             st->pending[st->pending_head].items = NULL;
@@ -379,13 +397,26 @@ static const char *slide_next_frame(Effect *self, EngineCtx *ctx) {
             SlideGroup *g = &st->active[gi];
             if (g->head < g->len) {
                 CharId id = g->items[g->head++];
+                if (st->flocking) {
+                    const EffectCharacter *ch = &ctx->terminal.arena.items[id];
+                    if (flock_launch(&st->flock, id, ch->motion.current_coord, ch->input_coord,
+                                     st->config.movement_speed) != 0) {
+                        fputs("glyphfx: out of memory (slide)\n", stderr);
+                        abort();
+                    }
+                    continue;
+                }
                 terminal_set_character_visibility(&ctx->terminal, id, true);
                 engine_activate_path(ctx, self, id, "input_path");
                 ac_insert(&ctx->active_characters, id);
             }
         }
         slide_retain_active(st);
-        engine_update(ctx, self);
+        if (st->flocking) {
+            flock_tick(&st->flock, ctx);
+        } else {
+            engine_update(ctx, self);
+        }
         return engine_frame(ctx);
     }
     return NULL;
@@ -404,6 +435,7 @@ static void slide_destroy(Effect *self) {
         free(st->active[i].items);
     }
     free(st->active);
+    flock_free(&st->flock);
     free(st);
     free(self);
 }

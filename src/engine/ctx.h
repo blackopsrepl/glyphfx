@@ -11,71 +11,30 @@
 #include "engine/effect.h"
 #include "engine/input.h"
 #include "engine/motion.h"
+#include "engine/motion_batch.h"
 #include "engine/terminal.h"
 #include "utils/clock.h"
 #include "utils/rng.h"
 
-// Pure-segment mirrors, indexed by character slot. The word pass evaluates
-// these without traversing characters, maps or frame records; ordered ticks
-// validate the mirror before committing its speculative result.
-typedef struct MotionEaseTable {
-    struct MotionEaseTable *next;
-    Easing ease;
-    int64_t steps;
-    double factors[];
-} MotionEaseTable;
-
-typedef struct {
-    Path *path;  // resolved active path, NULL when there is none
-    int64_t step;       // the path's current_step
-    uint64_t identity, geometry;  // path identity and revision at capture
-    size_t segment;
-    size_t segments_len;
-    int64_t max_steps;
-    double total, offset, limit;
-    Coord start, control, end;
-    Easing ease;
-    const double *factors;
-    bool has_ease, curved, over, valid;
-} MotionMirror;
-
-// Structure-of-arrays input for one bitmap word. Capture writes geometry once;
-// the SIMD kernel loads four adjacent slots from each numeric stream.
-typedef struct {
-    double step[64], max[64], total[64], offset[64], limit[64];
-    double sx[64], sy[64], cx[64], cy[64], ex[64], ey[64];
-} MotionWord;
-
-// One bitmap word's speculative results. Preparing a word never changes Path
-// records; callbacks can discard all remaining lanes without rolling back state.
-typedef struct {
-    Coord coord[64];
-    double distance[64];
-    int64_t step[64];
-    Scene *scene[64];
-    size_t scene_head[64], scene_count[64];
-    VisualHandle visual[64];
-    unsigned scene_flags[64];
-    uint64_t ready, idle, animation, epoch;
-    size_t word;
-} MotionBatch;
-
 typedef struct EngineCtx {
     Terminal terminal;
     Rng rng;
+    size_t rng_consumed;  // draws consumed in a buffered block, for resize restarts
     Clock clock;
     ActiveCharacters active_characters;
     Doze doze;  // characters parked through their pure ticks (engine/doze.h)
-    MotionMirror *mirrors;  // one per arena slot, grown with the arena
-    size_t mirrors_cap;
-    MotionWord *motion_words;
-    uint64_t *motion_mirrored;  // reusable mirror slots, one bit per character
-    uint64_t motion_epoch;  // callbacks invalidate speculative motion
+    MotionWord *motion_words;     // motion_slots / 64 of them
+    uint64_t *motion_mirrored;    // the characters whose path a word owns
+    size_t motion_slots;
     MotionBatch motion_batch;
-    MotionEaseTable *motion_eases;
+    MotionEaseTable *motion_eases[MOTION_EASE_BUCKETS];
     size_t motion_ease_values;
     bool preexisting_colors_present;
 } EngineCtx;
+
+static inline bool engine_path_mirrored(const EngineCtx *ctx, CharId id) {
+    return (size_t)id < ctx->motion_slots && ((ctx->motion_mirrored[(size_t)id >> 6] >> (id & 63)) & 1u);
+}
 
 int engine_ctx_init(EngineCtx *ctx, const char *input_data, const TerminalConfig *config, Rng rng, Clock clock,
                     PreprocessError *err);
@@ -95,6 +54,10 @@ void engine_bind(EngineCtx *ctx);
 const char *engine_frame(EngineCtx *ctx);
 void engine_handle_event(EngineCtx *ctx, Effect *effect, CharId id, Event event, const CallerKey *caller);
 void engine_activate_path(EngineCtx *ctx, Effect *effect, CharId id, const char *path_id);
+// The same by position: the order in which the character's paths or scenes were
+// created. Skips the name lookup.
+void engine_activate_path_slot(EngineCtx *ctx, Effect *effect, CharId id, size_t slot);
+void engine_activate_scene_slot(EngineCtx *ctx, Effect *effect, CharId id, size_t slot);
 // Builds the waypoint caller key used to register/match segment events.
 void engine_caller_from_waypoint(const Waypoint *wp, CallerKey *out);
 // Returns 0 on success, -1 on duplicate registration.

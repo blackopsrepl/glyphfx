@@ -33,7 +33,7 @@ jobs:
         run: tools/tests/cli_corpus.sh
       - name: Help (no-input default, wordmark, generated table)
         run: make cli-help
-      - name: PTY byte stream
+      - name: PTY screens and final cursor state
         run: python3 tools/tests/tty_compare.py
       - name: PTY runtime behavior
         run: python3 tools/tests/tty_signals.py

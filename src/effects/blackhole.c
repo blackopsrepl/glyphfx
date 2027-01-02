@@ -1,5 +1,6 @@
 #include "effects/blackhole.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -11,12 +12,14 @@
 #include "engine/canvas.h"
 #include "engine/character.h"
 #include "engine/ctx.h"
+#include "engine/stage.h"
 #include "engine/motion.h"
 #include "engine/terminal.h"
 #include "utils/easing.h"
 #include "utils/geometry.h"
 #include "utils/graphics.h"
 #include "utils/pycompat.h"
+#include "utils/strtab.h"
 
 typedef enum {
     BH_FORMING,
@@ -32,6 +35,26 @@ typedef struct {
     size_t cap;
 } IdVec;
 
+#define STAR_SYMBOLS 7
+#define STAR_SHADES 7
+#define COOL_TICKS 20
+
+// A star drawn on the stage, and the character it turns into: it is pulled into
+// the hole, thrown out near its place and drifts home.
+typedef struct {
+    Glide path;
+    union {
+        const LookRun *consumed;
+        const LookRun *cooling;
+    } looks;
+    Coord next;    // where the path after this one leads
+    double speed;  // and how fast
+    int64_t cooling_start;
+    uint32_t character_id;
+    uint32_t layer;
+    bool drifting;
+} Star;
+
 typedef struct {
     BlackholeConfig config;
     IdVec blackhole_chars;
@@ -44,6 +67,16 @@ typedef struct {
     int64_t f_delay;
     BhPhase phase;
     IdVec awaiting_blackhole;
+    bool *in_ring;  // by arena slot
+    // Without input colours to respect, all but the ring's few characters are
+    // drawn on a stage, and those too once they have exploded.
+    bool staged;
+    Stage stage;
+    EaseCurve singularity_curve, nearby_curve, drift_curve;
+    LookRun *consumed[STAR_SYMBOLS * STAR_SHADES];
+    LookRuns coolings;
+    Star *stars;      // the flying ones, or all that wait for the hole to form
+    size_t stars_len;
 } Blackhole;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -123,12 +156,7 @@ static int gradient_pair(Color a, Color b, int64_t steps, Gradient *out) {
 }
 
 static bool blackhole_contains(const Blackhole *st, CharId id) {
-    for (size_t i = 0; i < st->blackhole_chars.len; i++) {
-        if (st->blackhole_chars.items[i] == id) {
-            return true;
-        }
-    }
-    return false;
+    return st->in_ring[id];
 }
 
 void blackhole_config_defaults(void *cfg_ptr) {
@@ -153,8 +181,40 @@ void blackhole_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
+static int blackhole_stage_init(Blackhole *st, EngineCtx *ctx) {
+    st->staged = true;
+    ease_curve_init(&st->singularity_curve, easing_named(EASE_IN_EXPO));
+    ease_curve_init(&st->nearby_curve, easing_named(EASE_OUT_EXPO));
+    ease_curve_init(&st->drift_curve, easing_named(EASE_IN_CUBIC));
+    stage_runs_init(&st->coolings, &ctx->terminal);
+    size_t n = ctx->terminal.input_characters_len;
+    st->stars = malloc((n + 1) * sizeof(Star));
+    return st->stars && stage_init(&st->stage, &ctx->terminal, n) == 0 ? 0 : -1;
+}
+
+// A star's looks on its way into the hole: fading to black, then gone.
+static const LookRun *consumed_looks(Blackhole *st, const Terminal *t, size_t symbol, const char *name, size_t shade,
+                                     Color color, Color black) {
+    LookRun **slot = &st->consumed[symbol * STAR_SHADES + shade];
+    if (*slot) return *slot;
+    Gradient fade;
+    if (gradient_pair(color, black, 10, &fade) != 0) return NULL;
+    LookRun *run = malloc(sizeof(*run) + (fade.len + 1) * sizeof(VisualHandle));
+    if (run) {
+        SymbolId id = strtab_handle(name);
+        for (size_t i = 0; i < fade.len; i++) run->looks[i] = look_of(t, id, &fade.spectrum[i]);
+        VisualParams blank;
+        memset(&blank, 0, sizeof(blank));
+        run->looks[fade.len] = visual_make(" ", &blank);
+        run->len = fade.len + 1;
+        *slot = run;
+    }
+    gradient_free(&fade);
+    return run;
+}
+
 static int blackhole_prepare(Blackhole *st, EngineCtx *ctx, Effect *self) {
-    static const char *star_symbols[7] = {"*", "'", "`", "¤", "•", "°", "·"};
+    static const char *star_symbols[STAR_SYMBOLS] = {"*", "'", "`", "¤", "•", "°", "·"};
     Color sc1, sc2;
     color_from_hex("#4a4a4d", &sc1);
     color_from_hex("#ffffff", &sc2);
@@ -174,6 +234,7 @@ static int blackhole_prepare(Blackhole *st, EngineCtx *ctx, Effect *self) {
     while ((int64_t)st->blackhole_chars.len < st->blackhole_radius * 3 && available.len > 0) {
         int64_t index = rng_randrange(&ctx->rng, 0, (int64_t)available.len);
         idvec_push(&st->blackhole_chars, available.items[index]);
+        st->in_ring[available.items[index]] = true;
         for (size_t i = (size_t)index; i + 1 < available.len; i++) {
             available.items[i] = available.items[i + 1];
         }
@@ -271,9 +332,29 @@ static int blackhole_prepare(Blackhole *st, EngineCtx *ctx, Effect *self) {
     for (size_t i = 0; i < characters_len && rc == 0; i++) {
         CharId id = characters[i];
         terminal_set_character_visibility(&ctx->terminal, id, true);
-        const char *star_symbol = star_symbols[rng_choice_index(&ctx->rng, 7)];
+        size_t star_symbol_index = rng_choice_index(&ctx->rng, STAR_SYMBOLS);
+        const char *star_symbol = star_symbols[star_symbol_index];
         size_t star_color_index = rng_choice_index(&ctx->rng, starfield.len);
         Color star_color = starfield.spectrum[star_color_index];
+
+        if (st->staged && !blackhole_contains(st, id)) {
+            const EffectCharacter *ch = &ctx->terminal.arena.items[id];
+            const LookRun *looks = consumed_looks(st, &ctx->terminal, star_symbol_index, star_symbol,
+                                                  star_color_index, star_color, black);
+            if (!looks) {
+                rc = -1;
+                break;
+            }
+            Coord at = canvas_random_coord(&ctx->terminal.canvas, &ctx->rng, false, false);
+            Star *star = &st->stars[st->stars_len++];
+            star->looks.consumed = looks;
+            star->character_id = ch->character_id;
+            glide_start(&star->path, &st->singularity_curve, rng_uniform(&ctx->rng, 0.17, 0.30), at, canvas_center);
+            stage_settle(&st->stage, stage_cell(&st->stage, (int32_t)at.column, (int32_t)at.row),
+                         stage_rank(0, star->character_id), looks->looks[0]);
+            idvec_push(&st->awaiting_consumption, id);
+            continue;
+        }
 
         bool uses_pre = ctx->terminal.arena.items[id].uses_input_preexisting_colors;
         const char *starting_scn = animation_new_scene(&ctx->terminal.arena.items[id].animation, false, false,
@@ -421,7 +502,14 @@ static int blackhole_build(Effect *self, EngineCtx *ctx) {
     }
     free(characters);
 
-    int rc = blackhole_prepare(st, ctx, self);
+    st->in_ring = calloc(arena_len ? arena_len : 1, sizeof(bool));
+    int rc = st->in_ring ? 0 : -1;
+    if (rc == 0 && ctx->terminal.config.existing_color_handling == EXISTING_COLOR_IGNORE) {
+        rc = blackhole_stage_init(st, ctx);
+    }
+    if (rc == 0) {
+        rc = blackhole_prepare(st, ctx, self);
+    }
 
     int64_t bh_len = (int64_t)st->blackhole_chars.len;
     int64_t divisor = bh_len > 0 ? bh_len : 1;
@@ -734,9 +822,118 @@ static int blackhole_explode(Blackhole *st, EngineCtx *ctx, Effect *self) {
     return rc;
 }
 
+// blackhole_explode on the stage, with its random numbers in its order.
+static int blackhole_explode_staged(Blackhole *st, EngineCtx *ctx) {
+    static const char *const star_hex[6] = {"#ffcc0d", "#ff7326", "#ff194d", "#bf2669", "#702a8c", "#049dbf"};
+    Color star_colors[6];
+    for (size_t i = 0; i < 6; i++) color_from_hex(star_hex[i], &star_colors[i]);
+    // find_coords_on_circle(home, 3, 5), of which each character uses one point.
+    double arms[5][2];
+    double angle_step = 2.0 * M_PI / 5.0;
+    for (size_t i = 0; i < 5; i++) {
+        arms[i][0] = 3.0 * cos(angle_step * (double)i);
+        arms[i][1] = 3.0 * sin(angle_step * (double)i);
+    }
+
+    Terminal *t = &ctx->terminal;
+    size_t n = 0;
+    CharId *characters = terminal_get_characters(t, &ctx->rng, character_filter_default(),
+                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n);
+    stage_clear(&st->stage);
+    int rc = 0;
+    st->stars_len = 0;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        CharId id = characters[i];
+        const EffectCharacter *ch = &t->arena.items[id];
+        Star *star = &st->stars[st->stars_len++];
+        double home[2] = {(double)ch->input_coord.column, (double)ch->input_coord.row};
+        Spot nearby = spot_on_circle(home, arms[rng_randrange(&ctx->rng, 0, 5)]);
+        double nearby_speed = (double)rng_randint(&ctx->rng, 3, 4) / 10.0;
+        star->speed = (double)rng_randint(&ctx->rng, 4, 6) / 100.0;
+        const Color *color = &star_colors[rng_choice_index(&ctx->rng, 6)];
+        star->looks.cooling = stage_runs_fade(&st->coolings, strtab_interned_handle(ch->input_symbol), color,
+                                             &st->character_final_color_map[id], 10);
+        if (!star->looks.cooling) rc = -1;
+        star->character_id = ch->character_id;
+        star->next = ch->input_coord;
+        star->drifting = false;
+        // The stars ended in the hole, above the ring's characters but for one.
+        bool ring = blackhole_contains(st, id);
+        star->layer = ring ? (uint32_t)ch->layer : 2;
+        glide_start(&star->path, &st->nearby_curve, nearby_speed,
+                    ring ? ch->motion.current_coord : t->canvas.center, coord_new(nearby.column, nearby.row));
+    }
+    free(characters);
+    return rc;
+}
+
+// Stars on their way into the hole.
+static void stars_fall(Blackhole *st) {
+    Stage *s = &st->stage;
+    for (size_t i = 0; i < st->stars_len;) {
+        Star *star = &st->stars[i];
+        const LookRun *looks = star->looks.consumed;
+        Spot at = glide_step(&star->path);
+        uint32_t cell = stage_cell(s, at.column, at.row);
+        uint32_t rank = stage_rank(2, star->character_id);
+        if (glide_over(&star->path)) {
+            stage_settle(s, cell, rank, looks->looks[looks->len - 1]);
+            stage_put(s, cell, rank, looks->looks[looks->len - 1]);
+            *star = st->stars[--st->stars_len];
+            continue;
+        }
+        stage_put(s, cell, rank, looks->looks[synced_frame(star->path.length, star->path.reached, looks->len)]);
+        i++;
+    }
+}
+
+// And out of it again.
+static void stars_drift(Blackhole *st) {
+    Stage *s = &st->stage;
+    for (size_t i = 0; i < st->stars_len;) {
+        Star *star = &st->stars[i];
+        Spot at = glide_step(&star->path);
+        uint32_t cell = stage_cell(s, at.column, at.row);
+        uint32_t rank = stage_rank(star->layer, star->character_id);
+        if (glide_over(&star->path)) {
+            if (star->drifting) {
+                stage_land(s, cell, rank, star->looks.cooling, COOL_TICKS, star->cooling_start);
+                *star = st->stars[--st->stars_len];
+                continue;
+            }
+            glide_start(&star->path, &st->drift_curve, star->speed, coord_new(at.column, at.row), star->next);
+            star->cooling_start = s->now;
+            star->drifting = true;
+        }
+        stage_put(s, cell, rank,
+                  star->drifting ? look_run_at(star->looks.cooling, s->now - star->cooling_start, COOL_TICKS)
+                                 : star->looks.cooling->looks[0]);
+        i++;
+    }
+}
+
+static void blackhole_draw(Blackhole *st, const EngineCtx *ctx) {
+    Stage *s = &st->stage;
+    stage_begin(s);
+    if (st->phase == BH_COMPLETE) {
+        stars_drift(st);
+    } else {
+        // Until the hole has formed the stars stand still.
+        if (st->awaiting_consumption.len == 0) stars_fall(st);
+        for (size_t i = 0; i < st->blackhole_chars.len; i++) {
+            const EffectCharacter *ch = &ctx->terminal.arena.items[st->blackhole_chars.items[i]];
+            Coord at = ch->motion.current_coord;
+            stage_put(s, stage_cell(s, (int32_t)at.column, (int32_t)at.row),
+                      stage_rank((uint32_t)ch->layer, ch->character_id), ch->animation.current_visual);
+        }
+    }
+    stage_end(s);
+}
+
 static const char *blackhole_next_frame(Effect *self, EngineCtx *ctx) {
     Blackhole *st = self->state;
-    if (!ac_is_empty(&ctx->active_characters) || st->phase != BH_COMPLETE) {
+    if (!ac_is_empty(&ctx->active_characters) || st->phase != BH_COMPLETE || st->stars_len > 0 ||
+        st->stage.fades_len > 0) {
         switch (st->phase) {
             case BH_FORMING:
                 if (st->awaiting_blackhole.len > 0) {
@@ -755,7 +952,14 @@ static const char *blackhole_next_frame(Effect *self, EngineCtx *ctx) {
                 }
                 break;
             case BH_CONSUMING:
-                if (st->awaiting_consumption.len > 0) {
+                if (st->staged) {
+                    if (st->awaiting_consumption.len > 0) {
+                        stage_clear(&st->stage);
+                        st->awaiting_consumption.len = 0;
+                    } else if (st->stars_len == 0) {
+                        st->phase = BH_COLLAPSING;
+                    }
+                } else if (st->awaiting_consumption.len > 0) {
                     IdVec snapshot = idvec_clone(&st->awaiting_consumption);
                     for (size_t i = 0; i < snapshot.len; i++) {
                         engine_activate_path(ctx, self, snapshot.items[i], "singularity");
@@ -798,7 +1002,7 @@ static const char *blackhole_next_frame(Effect *self, EngineCtx *ctx) {
                     }
                 }
                 if (all_done) {
-                    int rc = blackhole_explode(st, ctx, self);
+                    int rc = st->staged ? blackhole_explode_staged(st, ctx) : blackhole_explode(st, ctx, self);
                     if (rc != 0) {
                         return NULL;
                     }
@@ -810,6 +1014,9 @@ static const char *blackhole_next_frame(Effect *self, EngineCtx *ctx) {
                 break;
         }
         engine_update(ctx, self);
+        if (st->staged) {
+            blackhole_draw(st, ctx);
+        }
         return engine_frame(ctx);
     }
     return NULL;
@@ -825,6 +1032,16 @@ static void blackhole_destroy(Effect *self) {
     idvec_free(&st->awaiting_blackhole);
     free(st->character_final_color_map);
     free(st->character_final_present);
+    free(st->in_ring);
+    stage_free(&st->stage);
+    ease_curve_free(&st->singularity_curve);
+    ease_curve_free(&st->nearby_curve);
+    ease_curve_free(&st->drift_curve);
+    for (size_t i = 0; i < STAR_SYMBOLS * STAR_SHADES; i++) {
+        free(st->consumed[i]);
+    }
+    stage_runs_free(&st->coolings);
+    free(st->stars);
     free(st);
     free(self);
 }

@@ -16,31 +16,37 @@
 #include "utils/geometry.h"
 
 typedef struct {
-    uint32_t character_id;  // Python-compatible allocation id; ordering key
-    const char *input_symbol;  // interned (strtab), process lifetime
     Coord input_coord;
+    const char *input_symbol;  // interned (strtab), process lifetime
     // Place the motion cursor next to the active scene, not its name map.
     Motion motion;
     Animation animation;
-    bool is_visible;
-    bool has_input_fg_seq;
-    char *input_ansi_fg_sequence;  // owned
-    bool has_input_bg_seq;
-    char *input_ansi_bg_sequence;  // owned
+    uint32_t character_id;  // Python-compatible allocation id; ordering key
+    uint32_t links_len;
     int64_t layer;
-    bool is_fill_character;
-    bool uses_input_preexisting_colors;
     EventHandler event_handler;
     CharId *links;  // ascending by id, owned
-    size_t links_len;
-    size_t links_cap;
-    CharId north;
-    CharId east;
-    CharId south;
-    CharId west;
+    char *input_ansi_fg_sequence;  // owned
+    char *input_ansi_bg_sequence;  // owned
+    bool is_visible;
+    bool is_fill_character;
+    bool uses_input_preexisting_colors;
+    bool has_input_fg_seq;
+    bool has_input_bg_seq;
 } EffectCharacter;
 
 void character_init(EffectCharacter *ch, uint32_t character_id, const char *symbol, int64_t column, int64_t row);
+// character_init by copying one that was just initialised with the same symbol
+// (character_template): most of a canvas is a few symbols over and over.
+void character_template(EffectCharacter *fresh, const char *symbol);
+static inline void character_copy(EffectCharacter *ch, const EffectCharacter *fresh, uint32_t character_id,
+                                  int64_t column, int64_t row) {
+    *ch = *fresh;
+    ch->character_id = character_id;
+    ch->motion.render_id = (int32_t)character_id;
+    ch->animation.render_id = (int32_t)character_id;
+    ch->input_coord = ch->motion.current_coord = coord_new(column, row);
+}
 void character_free(EffectCharacter *ch);
 // Movement is complete while no path is active; then the animation decides.
 bool character_is_active(const EffectCharacter *ch);
@@ -55,5 +61,7 @@ void arena_init(Arena *a);
 void arena_free(Arena *a);
 // Returns the index of a newly grown, uninitialized slot.
 CharId arena_alloc(Arena *a);
+// Room for n more slots at once; arena_alloc still grows by itself if it fails.
+void arena_reserve(Arena *a, size_t n);
 
 #endif

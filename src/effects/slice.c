@@ -10,8 +10,19 @@
 #include "engine/terminal.h"
 #include "utils/graphics.h"
 
+// Half a row, which slides as one: the leader runs the path for all of it.
+typedef struct {
+    CharId leader;
+    const VisualHandle *looks;  // the whole row's, 0 where it has no character
+    size_t first, end;          // this half's columns on the screen
+} SlicePart;
+
 typedef struct {
     SliceConfig config;
+    SlicePart *parts;  // in painter order
+    size_t parts_len;
+    VisualHandle *looks;
+    VisualHandle *frame;
 } Slice;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -97,6 +108,80 @@ static int slice_send_to(EngineCtx *ctx, Effect *self, SliceConfig *cfg, CharId 
     return 0;
 }
 
+// A vertical slice moves every half row rigidly, so one character per half runs
+// the engine and the rest are painted beside it. That needs characters of lower
+// rows to be drawn over those of higher ones, as reading order makes them.
+static bool slice_rows_ordered(const CharIdGrouping *rows) {
+    CharId above = -1;
+    for (size_t r = rows->len; r-- > 0;) {
+        CharId highest = above;
+        for (size_t k = 0; k < rows->buckets[r].len; k++) {
+            CharId id = rows->buckets[r].items[k];
+            if (id <= above) return false;
+            if (id > highest) highest = id;
+        }
+        above = highest;
+    }
+    return true;
+}
+
+static int slice_build_parts(Effect *self, EngineCtx *ctx, const CharIdGrouping *rows) {
+    Slice *st = self->state;
+    Terminal *t = &ctx->terminal;
+    terminal_take_grid(t);
+    size_t width = t->cache_width;
+    st->parts = calloc(rows->len * 2 + 1, sizeof(SlicePart));
+    st->looks = calloc(rows->len * width + 1, sizeof(VisualHandle));
+    st->frame = calloc(t->cache_height * width + 1, sizeof(VisualHandle));
+    if (!st->parts || !st->looks || !st->frame) return -1;
+    for (size_t r = rows->len; r-- > 0;) {
+        const CharIdBucket *row = &rows->buckets[r];
+        VisualHandle *looks = st->looks + r * width;
+        for (int half = 0; half < 2; half++) {
+            SlicePart part = {.leader = CHAR_ID_NONE, .looks = looks, .first = width, .end = 0};
+            for (size_t k = 0; k < row->len; k++) {
+                CharId id = row->items[k];
+                const EffectCharacter *ch = &t->arena.items[id];
+                int64_t column = ch->input_coord.column;
+                if ((column > t->canvas.text_center_column) != (half == 1)) continue;
+                if (part.leader == CHAR_ID_NONE) part.leader = id;
+                int64_t x = column + t->canvas_column_offset;
+                if (x < t->visible_left || x > t->visible_right) continue;
+                size_t at = (size_t)(x - 1);
+                looks[at] = ch->animation.current_visual;
+                if (at < part.first) part.first = at;
+                if (at >= part.end) part.end = at + 1;
+            }
+            if (part.leader == CHAR_ID_NONE) continue;
+            int64_t column = t->arena.items[part.leader].input_coord.column;
+            int64_t from = half ? t->canvas.bottom - 1 : t->canvas.top + 1;
+            if (slice_send_to(ctx, self, &st->config, part.leader, coord_new(column, from)) != 0) return -1;
+            ac_insert(&ctx->active_characters, part.leader);
+            st->parts[st->parts_len++] = part;
+        }
+    }
+    return 0;
+}
+
+static void slice_paint(const Slice *st, EngineCtx *ctx) {
+    Terminal *t = &ctx->terminal;
+    size_t width = t->cache_width;
+    memset(st->frame, 0, t->cache_height * width * sizeof(VisualHandle));
+    for (size_t i = 0; i < st->parts_len; i++) {
+        const SlicePart *part = &st->parts[i];
+        int64_t y = t->arena.items[part->leader].motion.current_coord.row + t->canvas_row_offset;
+        if (y < t->visible_bottom || y > t->visible_top) continue;
+        VisualHandle *to = st->frame + (size_t)(y - 1) * width;
+        const VisualHandle *looks = part->looks;
+        for (size_t x = part->first; x < part->end; x++) {
+            to[x] = looks[x] ? looks[x] : to[x];
+        }
+    }
+    for (size_t row = 0; row < t->cache_height; row++) {
+        terminal_paint_row(t, row, st->frame + row * width);
+    }
+}
+
 static int slice_build(Effect *self, EngineCtx *ctx) {
     Slice *st = self->state;
     SliceConfig *cfg = &st->config;
@@ -164,7 +249,11 @@ static int slice_build(Effect *self, EngineCtx *ctx) {
     if (cfg->slice_direction == SLICE_VERTICAL) {
         CharIdGrouping rows =
             terminal_get_characters_grouped(&ctx->terminal, character_filter_default(), CG_ROW_BOTTOM_TO_TOP);
-        for (size_t r = 0; r < rows.len && rc == 0; r++) {
+        bool rigid = slice_rows_ordered(&rows);
+        if (rigid) {
+            rc = slice_build_parts(self, ctx, &rows);
+        }
+        for (size_t r = 0; r < rows.len && rc == 0 && !rigid; r++) {
             CharIdBucket *row = &rows.buckets[r];
             for (size_t k = 0; k < row->len && rc == 0; k++) {
                 CharId id = row->items[k];
@@ -326,6 +415,10 @@ static int slice_build(Effect *self, EngineCtx *ctx) {
 static const char *slice_next_frame(Effect *self, EngineCtx *ctx) {
     if (!ac_is_empty(&ctx->active_characters)) {
         engine_update(ctx, self);
+        const Slice *st = self->state;
+        if (st->parts) {
+            slice_paint(st, ctx);
+        }
         return engine_frame(ctx);
     }
     return NULL;
@@ -336,6 +429,9 @@ static void slice_destroy(Effect *self) {
     if (!st) {
         return;
     }
+    free(st->parts);
+    free(st->looks);
+    free(st->frame);
     free(st);
     free(self);
 }

@@ -6,8 +6,10 @@
 
 #include "effects/registry.h"
 #include "engine/animation.h"
+#include "engine/cell_groups.h"
 #include "engine/ctx.h"
 #include "engine/terminal.h"
+#include "utils/strtab.h"
 #include "utils/graphics.h"
 #include "utils/sequence_easer.h"
 
@@ -21,6 +23,13 @@ typedef struct {
     Color *base_color_map;
     bool *base_color_present;
     size_t base_color_len;
+    // Every character plays the same highlight with its group: the groups' cells
+    // are painted and no character runs through the engine.
+    bool painted;
+    LookRuns runs;
+    CellGroups cells;
+    GroupPlayer player;
+    size_t reached;  // groups started
 } Highlight;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -70,9 +79,67 @@ void highlight_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
+#define HIGHLIGHT_RISE 3
+#define HIGHLIGHT_DURATION 2
+
+typedef struct {
+    const Gradient *final_gradient;
+    const HighlightConfig *cfg;
+} HighlightShades;
+
+static int highlight_shades(const void *from, size_t color, Gradient *out) {
+    const HighlightShades *s = from;
+    Color base = s->final_gradient->spectrum[color];
+    Color bright = color_adjust_brightness(&base, s->cfg->highlight_brightness);
+    Color stops[4] = {base, bright, bright, base};
+    int64_t steps[3] = {HIGHLIGHT_RISE, s->cfg->highlight_width, HIGHLIGHT_RISE};
+    return gradient_new(stops, 4, steps, 3, false, false, out);
+}
+
+static int highlight_build_painted(Highlight *st, EngineCtx *ctx) {
+    HighlightConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
+    st->painted = true;
+    easing_tracker_init(&st->easer.tracker, easing_named(EASE_IN_OUT_CIRC), 100, true);
+    Gradient final_gradient;
+    if (gradient_new(cfg->final_gradient_stops.items, cfg->final_gradient_stops.len,
+                     cfg->final_gradient_steps.items, cfg->final_gradient_steps.len, false, false,
+                     &final_gradient) != 0) {
+        return -1;
+    }
+    HighlightShades shades = {&final_gradient, cfg};
+    size_t run_len = (size_t)cfg->highlight_width + 2 * HIGHLIGHT_RISE + 1;
+    TextGradient colors;
+    Coord *coords = NULL;
+    uint32_t *starts = NULL;
+    int rc = text_gradient_init(&colors, &final_gradient, &t->canvas, cfg->final_gradient_direction);
+    if (rc == 0) rc = group_runs_init(&st->runs, t, run_len, final_gradient.len, highlight_shades, &shades);
+    if (rc == 0) rc = group_runs_for_input(&st->runs, &colors, &coords, &starts);
+    if (rc == 0) {
+        rc = cell_groups_init(&st->cells, t, coords, starts, t->input_characters_len, cfg->highlight_direction);
+    }
+    if (rc == 0) rc = group_player_init(&st->player, &st->cells, &st->runs, HIGHLIGHT_DURATION);
+    if (rc == 0) {
+        // A run ends in the character's own colour, which shows from the start.
+        terminal_take_grid(t);
+        const PaintCell *end = st->cells.cells + st->cells.ends[st->cells.len - 1];
+        for (const PaintCell *cell = st->cells.cells; cell < end; cell++) {
+            terminal_paint(t, cell->row, cell->column, st->runs.looks[cell->at + run_len - 1]);
+        }
+    }
+    free(coords);
+    free(starts);
+    text_gradient_free(&colors);
+    gradient_free(&final_gradient);
+    return rc;
+}
+
 static int highlight_build(Effect *self, EngineCtx *ctx) {
     Highlight *st = self->state;
     HighlightConfig *cfg = &st->config;
+    if (cells_wear_looks(&ctx->terminal)) {
+        return highlight_build_painted(st, ctx);
+    }
 
     st->groups = terminal_get_characters_grouped(&ctx->terminal, character_filter_default(),
                                                  cfg->highlight_direction);
@@ -108,6 +175,11 @@ static int highlight_build(Effect *self, EngineCtx *ctx) {
     memset(&no_ease, 0, sizeof(no_ease));
 
     int rc = 0;
+    Color last_base;
+    memset(&last_base, 0, sizeof(last_base));
+    bool has_last = false;
+    struct { SymbolId symbol; VisualHandle look; FrameRun run; } runs[128];
+    memset(runs, 0, sizeof(runs));
     for (size_t i = 0; i < n && rc == 0; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
@@ -150,6 +222,21 @@ static int highlight_build(Effect *self, EngineCtx *ctx) {
         base_colors.has_bg = bg_present;
         base_colors.bg = bg_color;
 
+        if (!dynamic && ch->animation.existing_color_handling != EXISTING_COLOR_ALWAYS) {
+            SymbolId symbol = ch->animation.input_symbol;
+            if (!has_last || !color_eq(&last_base, &base_color)) {
+                memset(runs, 0, sizeof(runs));
+                last_base = base_color;
+                has_last = true;
+            } else if (runs[symbol & 127].symbol == symbol) {
+                animation_show_visual(&ch->animation, runs[symbol & 127].look);
+                const char *name =
+                    animation_new_scene(&ch->animation, false, false, SYNC_DISTANCE, false, no_ease, "highlight", uses_pre);
+                rc = scene_set_frame_run(om_get_interned(&ch->animation.scenes, name), runs[symbol & 127].run);
+                if (rc == 0) terminal_set_character_visibility(&ctx->terminal, id, true);
+                continue;
+            }
+        }
         Gradient highlight_gradient;
         bool has_highlight_gradient = false;
         if (base_present) {
@@ -195,6 +282,12 @@ static int highlight_build(Effect *self, EngineCtx *ctx) {
                 gradient_free(&highlight_gradient);
             }
         }
+        if (rc == 0 && has_last) {
+            SymbolId symbol = ch->animation.input_symbol;
+            runs[symbol & 127].symbol = symbol;
+            runs[symbol & 127].look = ch->animation.current_visual;
+            runs[symbol & 127].run = scene_frame_run(om_get(&ch->animation.scenes, "highlight"));
+        }
         if (rc == 0) {
             terminal_set_character_visibility(&ctx->terminal, id, true);
         }
@@ -206,8 +299,21 @@ static int highlight_build(Effect *self, EngineCtx *ctx) {
     return rc;
 }
 
+static const char *highlight_next_painted(Highlight *st, EngineCtx *ctx) {
+    if (!st->player.playing && easing_tracker_is_complete(&st->easer.tracker)) {
+        return NULL;
+    }
+    size_t reached = eased_groups(&st->easer.tracker, st->cells.len);
+    for (; st->reached < reached; st->reached++) group_player_start(&st->player, st->reached);
+    group_player_tick(&st->player, &ctx->terminal);
+    return engine_frame(ctx);
+}
+
 static const char *highlight_next_frame(Effect *self, EngineCtx *ctx) {
     Highlight *st = self->state;
+    if (st->painted) {
+        return highlight_next_painted(st, ctx);
+    }
     bool easer_complete = sequence_easer_is_complete(&st->easer);
     if (!ac_is_empty(&ctx->active_characters) || !easer_complete) {
         SequenceStep step = sequence_easer_step(&st->easer);
@@ -230,6 +336,9 @@ static void highlight_destroy(Effect *self) {
         return;
     }
     charidgrouping_free(&st->groups);
+    group_player_free(&st->player);
+    cell_groups_free(&st->cells);
+    group_runs_free(&st->runs);
     free(st->base_color_map);
     free(st->base_color_present);
     free(st);

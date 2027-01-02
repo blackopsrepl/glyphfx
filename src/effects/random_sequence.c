@@ -6,8 +6,10 @@
 
 #include "effects/registry.h"
 #include "engine/animation.h"
+#include "engine/cell_groups.h"
 #include "engine/ctx.h"
 #include "engine/terminal.h"
+#include "utils/strtab.h"
 
 #define DYNAMIC_NEUTRAL_GRAY "808080"
 
@@ -51,6 +53,13 @@ typedef struct {
     size_t pending_len;
     size_t pending_cap;
     int64_t characters_per_tick;
+    // Every character plays the same gradient: the cells that start on one tick
+    // are a group, and no character runs through the engine.
+    bool painted;
+    LookRuns runs;
+    CellGroups cells;
+    GroupPlayer player;
+    size_t started;  // groups
 } RandomSequenceState;
 
 static void pending_push(RandomSequenceState *st, CharId id) {
@@ -94,6 +103,80 @@ static void push_int_default(IntList *list, int64_t v) {
     list->items[list->len++] = v;
 }
 
+#define FADE_STEPS 7
+
+typedef struct {
+    const Gradient *final_gradient;
+    Color background;
+} RandomSequenceShades;
+
+static int rs_shades(const void *from, size_t color, Gradient *out) {
+    const RandomSequenceShades *s = from;
+    Color stops[2] = {s->background, s->final_gradient->spectrum[color]};
+    return gradient_with_steps(stops, 2, FADE_STEPS, false, out);
+}
+
+// rng_shuffle's draws, and the cells in the order they start: from the back of
+// the shuffled characters, per_tick of them on each tick.
+static int rs_cells(CellGroups *g, EngineCtx *ctx, const Coord *coords, const uint32_t *starts, size_t n,
+                    size_t per_tick) {
+    uint32_t *order = malloc((n + 1) * sizeof(uint32_t));
+    g->cells = malloc((n + 1) * sizeof(PaintCell));
+    g->ends = malloc((n / per_tick + 1) * sizeof(size_t));
+    if (!order || !g->cells || !g->ends) {
+        free(order);
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) order[i] = (uint32_t)i;
+    for (size_t i = n; i-- > 1;) {
+        size_t j = (size_t)rng_randbelow(&ctx->rng, (uint64_t)i + 1);
+        uint32_t moved = order[i];
+        order[i] = order[j];
+        order[j] = moved;
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t at = order[n - 1 - i];
+        size_t row;
+        size_t column;
+        if (terminal_cell_at(&ctx->terminal, coords[at], &row, &column)) {
+            g->cells[used++] = (PaintCell){(uint32_t)row, (uint32_t)column, starts[at]};
+        }
+        if ((i + 1) % per_tick == 0 || i + 1 == n) g->ends[g->len++] = used;
+    }
+    free(order);
+    return 0;
+}
+
+static int rs_build_painted(RandomSequenceState *st, EngineCtx *ctx) {
+    RandomSequenceConfig *cfg = &st->config;
+    Terminal *t = &ctx->terminal;
+    st->painted = true;
+    Gradient final_gradient;
+    if (gradient_new(cfg->final_gradient_stops.items, cfg->final_gradient_stops.len,
+                     cfg->final_gradient_steps.items, cfg->final_gradient_steps.len, false, false,
+                     &final_gradient) != 0) {
+        return -1;
+    }
+    RandomSequenceShades shades = {&final_gradient, t->config.terminal_background_color};
+    TextGradient colors;
+    Coord *coords = NULL;
+    uint32_t *starts = NULL;
+    int rc = text_gradient_init(&colors, &final_gradient, &t->canvas, cfg->final_gradient_direction);
+    if (rc == 0) rc = group_runs_init(&st->runs, t, FADE_STEPS + 1, final_gradient.len, rs_shades, &shades);
+    if (rc == 0) rc = group_runs_for_input(&st->runs, &colors, &coords, &starts);
+    if (rc == 0) {
+        rc = rs_cells(&st->cells, ctx, coords, starts, t->input_characters_len, (size_t)st->characters_per_tick);
+    }
+    if (rc == 0) rc = group_player_init(&st->player, &st->cells, &st->runs, cfg->final_gradient_frames);
+    if (rc == 0) terminal_take_grid(t);
+    free(coords);
+    free(starts);
+    text_gradient_free(&colors);
+    gradient_free(&final_gradient);
+    return rc;
+}
+
 static int rs_build(Effect *self, EngineCtx *ctx) {
     RandomSequenceState *st = self->state;
     RandomSequenceConfig *cfg = &st->config;
@@ -102,6 +185,10 @@ static int rs_build(Effect *self, EngineCtx *ctx) {
         (int64_t)(cfg->speed * (double)ctx->terminal.input_characters_len);
     if (st->characters_per_tick < 1) {
         st->characters_per_tick = 1;
+    }
+    if (cells_wear_looks(&ctx->terminal) && cfg->final_gradient_frames >= 1 &&
+        cfg->final_gradient_frames <= INT32_MAX) {
+        return rs_build_painted(st, ctx);
     }
 
     Gradient final_gradient;
@@ -126,6 +213,11 @@ static int rs_build(Effect *self, EngineCtx *ctx) {
                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &n_chars);
 
     int rc = 0;
+    Gradient gradient = {0};
+    Color gradient_final;
+    memset(&gradient_final, 0, sizeof(gradient_final));
+    struct { SymbolId symbol; FrameRun run; } runs[128];
+    memset(runs, 0, sizeof(runs));
     for (size_t i = 0; i < n_chars; i++) {
         CharId id = characters[i];
         EffectCharacter *ch = &ctx->terminal.arena.items[id];
@@ -202,15 +294,25 @@ static int rs_build(Effect *self, EngineCtx *ctx) {
                 }
             }
         } else {
-            Color stops[2] = {ctx->terminal.config.terminal_background_color, final_colors.fg};
-            Gradient gradient;
-            if (gradient_with_steps(stops, 2, 7, false, &gradient) != 0) {
-                rc = -1;
-            } else {
-                if (scene_apply_gradient_to_symbols(scene, symbols, 1, frames, &gradient, NULL) != 0) {
+            if (!gradient.len || !color_eq(&gradient_final, &final_colors.fg)) {
+                Color stops[2] = {ctx->terminal.config.terminal_background_color, final_colors.fg};
+                gradient_free(&gradient);
+                memset(runs, 0, sizeof(runs));
+                if (gradient_with_steps(stops, 2, 7, false, &gradient) != 0) {
                     rc = -1;
                 }
-                gradient_free(&gradient);
+                gradient_final = final_colors.fg;
+            }
+            SymbolId symbol = ch->animation.input_symbol;
+            bool shared = scene_looks_shared(scene);
+            if (rc != 0) {
+            } else if (shared && runs[symbol & 127].symbol == symbol) {
+                rc = scene_set_frame_run(scene, runs[symbol & 127].run);
+            } else if (scene_apply_gradient_to_symbols(scene, symbols, 1, frames, &gradient, NULL) != 0) {
+                rc = -1;
+            } else if (shared) {
+                runs[symbol & 127].symbol = symbol;
+                runs[symbol & 127].run = scene_frame_run(scene);
             }
         }
 
@@ -220,6 +322,7 @@ static int rs_build(Effect *self, EngineCtx *ctx) {
             break;
         }
     }
+    gradient_free(&gradient);
     free(characters);
     coordcolormap_free(&mapping);
     gradient_free(&final_gradient);
@@ -232,6 +335,14 @@ static int rs_build(Effect *self, EngineCtx *ctx) {
 
 static const char *rs_next_frame(Effect *self, EngineCtx *ctx) {
     RandomSequenceState *st = self->state;
+    if (st->painted) {
+        if (st->started == st->cells.len && !st->player.playing) {
+            return NULL;
+        }
+        if (st->started < st->cells.len) group_player_start(&st->player, st->started++);
+        group_player_tick(&st->player, &ctx->terminal);
+        return engine_frame(ctx);
+    }
     if (st->pending_len == 0 && ac_is_empty(&ctx->active_characters)) {
         return NULL;
     }
@@ -253,6 +364,9 @@ static void rs_destroy(Effect *self) {
         return;
     }
     free(st->pending);
+    group_player_free(&st->player);
+    cell_groups_free(&st->cells);
+    group_runs_free(&st->runs);
     free(st);
     free(self);
 }

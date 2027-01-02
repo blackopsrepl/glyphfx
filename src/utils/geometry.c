@@ -76,11 +76,11 @@ CoordVec find_coords_on_circle(Coord origin, int64_t radius, int64_t coords_limi
     return points;
 }
 
-static int64_t circle_max_y_offset(int64_t x, int64_t h, int64_t k, double a_squared, double b_squared, int64_t *out) {
-    (void)k;
-    double x_component = pow((double)(x - h), 2.0) / a_squared;
-    *out = (int64_t)pow(b_squared * (1.0 - x_component), 0.5);
-    return 0;
+int64_t circle_row_offset(Coord center, int64_t diameter, int64_t x) {
+    double a_squared = pow((double)diameter, 2.0);
+    double b_squared = pow((double)diameter / 2.0, 2.0);
+    double x_component = pow((double)(x - center.column), 2.0) / a_squared;
+    return (int64_t)pow(b_squared * (1.0 - x_component), 0.5);
 }
 
 CoordVec find_coords_in_circle(Coord center, int64_t diameter) {
@@ -91,11 +91,8 @@ CoordVec find_coords_in_circle(Coord center, int64_t diameter) {
     }
     int64_t h = center.column;
     int64_t k = center.row;
-    double a_squared = pow((double)diameter, 2.0);
-    double b_squared = pow((double)diameter / 2.0, 2.0);
     for (int64_t x = h - diameter; x <= h + diameter; x++) {
-        int64_t max_offset = 0;
-        circle_max_y_offset(x, h, k, a_squared, b_squared, &max_offset);
+        int64_t max_offset = circle_row_offset(center, diameter, x);
         for (int64_t y = k - max_offset; y <= k + max_offset; y++) {
             coordvec_push(&coords, coord_new(x, y));
         }

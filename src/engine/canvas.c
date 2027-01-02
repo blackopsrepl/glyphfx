@@ -56,10 +56,6 @@ Canvas canvas_new(int64_t top, int64_t right) {
     return c;
 }
 
-bool canvas_coord_is_in_canvas(const Canvas *c, Coord coord) {
-    return c->left <= coord.column && coord.column <= c->right && c->bottom <= coord.row && coord.row <= c->top;
-}
-
 bool canvas_coord_is_in_text(const Canvas *c, Coord coord) {
     return c->text_left <= coord.column && coord.column <= c->text_right && c->text_bottom <= coord.row &&
            coord.row <= c->text_top;

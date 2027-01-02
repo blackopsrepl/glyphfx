@@ -13,9 +13,23 @@
 #define FRONT_MARGIN 6.0
 #define FRONT_GLOW 4.0
 
+// A frame's wave at one column: every character of the column shares it.
+typedef struct {
+    int64_t frame;  // the frame this was computed for, -1 before the first
+    int64_t dy;
+    double crest;
+    double near;
+    bool mixed;     // `color` is `base` lit by this frame's crest
+    Color base;
+    Color color;
+} WaveColumn;
+
 typedef struct {
     BannerwaveConfig config;
     OrigCast cast;
+    WaveColumn *columns;
+    size_t n_columns;
+    bool *plain;  // per cast member: already wearing its final colour
     double left;
     double right;
     int64_t frame;
@@ -54,6 +68,20 @@ static int bannerwave_build(Effect *self, EngineCtx *ctx) {
     }
     st->left = (double)ctx->terminal.canvas.text_left - FRONT_MARGIN;
     st->right = (double)ctx->terminal.canvas.text_right + FRONT_MARGIN;
+    for (size_t i = 0; i < st->cast.len; i++) {
+        int64_t column = ctx->terminal.arena.items[st->cast.ids[i]].input_coord.column;
+        if (column >= 0 && (size_t)column >= st->n_columns) {
+            st->n_columns = (size_t)column + 1;
+        }
+    }
+    st->columns = calloc(st->n_columns ? st->n_columns : 1, sizeof(WaveColumn));
+    st->plain = calloc(st->cast.len ? st->cast.len : 1, sizeof(bool));
+    if (!st->columns || !st->plain) {
+        return -1;
+    }
+    for (size_t i = 0; i < st->n_columns; i++) {
+        st->columns[i].frame = -1;
+    }
     int64_t end = cfg->wave_frames + cfg->settle_frames;
     st->last_frame = end > cfg->reveal_frames ? end : cfg->reveal_frames;
     return 0;
@@ -88,20 +116,33 @@ static const char *bannerwave_next_frame(Effect *self, EngineCtx *ctx) {
             orig_hide(ctx, id);
             continue;
         }
-        double s = sin(x * k - t * w);
-        int64_t dy = (int64_t)floor(amp * s + 0.5);
-        double crest = (s > 0.0 ? s : 0.0) * swell;
-        double near = 1.0 - (front - x) / FRONT_GLOW;
-        near = near > 0.0 ? near : 0.0;
-        const Color *fin = st->cast.has_final[i] ? &st->cast.final[i] : NULL;
-        if (!fin || (crest <= 0.0 && near <= 0.0)) {
-            orig_look(ctx, id, orig_input_symbol(ctx, id), fin, NULL);
-        } else {
-            Color lit = orig_mix(fin, &cfg->highlight_color, crest * 0.45);
-            Color c = orig_mix(&lit, &cfg->highlight_color, near);
-            orig_look(ctx, id, orig_input_symbol(ctx, id), &c, NULL);
+        WaveColumn *wave = &st->columns[ch->input_coord.column];
+        if (wave->frame != f) {
+            double s = sin(x * k - t * w);
+            double near = 1.0 - (front - x) / FRONT_GLOW;
+            wave->frame = f;
+            wave->dy = (int64_t)floor(amp * s + 0.5);
+            wave->crest = (s > 0.0 ? s : 0.0) * swell;
+            wave->near = near > 0.0 ? near : 0.0;
+            wave->mixed = false;
         }
-        orig_place(ctx, id, coord_new(ch->input_coord.column, ch->input_coord.row + dy));
+        const Color *fin = st->cast.has_final[i] ? &st->cast.final[i] : NULL;
+        if (!fin || (wave->crest <= 0.0 && wave->near <= 0.0)) {
+            if (!st->plain[i]) {
+                orig_look(ctx, id, orig_input_symbol(ctx, id), fin, NULL);
+                st->plain[i] = true;
+            }
+        } else {
+            if (!wave->mixed || memcmp(&wave->base, fin, sizeof(Color)) != 0) {
+                Color lit = orig_mix(fin, &cfg->highlight_color, wave->crest * 0.45);
+                wave->color = orig_mix(&lit, &cfg->highlight_color, wave->near);
+                wave->base = *fin;
+                wave->mixed = true;
+            }
+            orig_look(ctx, id, orig_input_symbol(ctx, id), &wave->color, NULL);
+            st->plain[i] = false;
+        }
+        orig_place(ctx, id, coord_new(ch->input_coord.column, ch->input_coord.row + wave->dy));
     }
     st->frame++;
     return engine_frame(ctx);
@@ -113,6 +154,8 @@ static void bannerwave_destroy(Effect *self) {
         return;
     }
     orig_cast_free(&st->cast);
+    free(st->columns);
+    free(st->plain);
     free(st);
     free(self);
 }

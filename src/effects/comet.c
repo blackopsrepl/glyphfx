@@ -166,16 +166,18 @@ static void fly(EngineCtx *ctx, Comet *st, size_t i, int64_t f) {
     orig_place(ctx, id, arc_point(st, ch, i, p, curve));
     const Color *bg = &ctx->terminal.config.terminal_background_color;
     size_t n_sym = cfg->trail_symbols.len;
+    double previous = (double)(f - st->launch[i] - 1) / (double)cfg->flight_frames;
     for (int64_t k = 0; k < cfg->trail_length; k++) {
         CharId tid = st->trail[i * (size_t)cfg->trail_length + (size_t)k];
-        double pk = p - (double)(k + 1) * TRAIL_SPACING / (double)cfg->flight_frames;
+        double behind = (double)(k + 1) * TRAIL_SPACING / (double)cfg->flight_frames;
+        double pk = p - behind;
         if (pk < 0.0) {
-            orig_hide(ctx, tid);
-            continue;
+            // This particle and all those behind it have yet to launch: they
+            // were created hidden, and a flight only ever reveals them.
+            break;
         }
         // A particle's color and glyph depend on its slot, not its position.
-        double previous = (double)(f - st->launch[i] - 1) / (double)cfg->flight_frames;
-        if (!st->state[i] || previous < (double)(k + 1) * TRAIL_SPACING / (double)cfg->flight_frames) {
+        if (!st->state[i] || previous < behind) {
             double age = (double)(k + 1) / (double)(cfg->trail_length + 1);
             size_t s = (size_t)(age * (double)n_sym);
             Color c = orig_mix(fin, bg, age);

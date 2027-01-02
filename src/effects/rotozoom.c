@@ -27,6 +27,7 @@ typedef struct {
     double pcx, pcy;  // pivot: the middle of the text
     double pan_phase;
     CharId *disp;     // the character living at each canvas cell
+    VisualHandle *looks;  // per cast member: its texture look, NULL when not shared
     int64_t left, bottom, w, h;
     int64_t frame;
 } Rotozoom;
@@ -97,6 +98,16 @@ static int rotozoom_build(Effect *self, EngineCtx *ctx) {
     if (!st->grid || !st->disp) {
         return -1;
     }
+    if (orig_looks_shared(ctx)) {
+        st->looks = calloc(st->cast.len ? st->cast.len : 1, sizeof(VisualHandle));
+        if (!st->looks) {
+            return -1;
+        }
+        for (size_t i = 0; i < st->cast.len; i++) {
+            st->looks[i] = orig_visual(ctx, orig_input_symbol(ctx, st->cast.ids[i]),
+                                       st->cast.has_final[i] ? &st->cast.final[i] : NULL, NULL);
+        }
+    }
     for (size_t i = 0; i < st->cast.len; i++) {
         Coord c = ctx->terminal.arena.items[st->cast.ids[i]].input_coord;
         st->grid[(c.row - st->tb) * st->tw + (c.column - st->tl)] = (int64_t)i + 1;
@@ -149,8 +160,12 @@ static const char *rotozoom_next_frame(Effect *self, EngineCtx *ctx) {
                 continue;
             }
             size_t k = (size_t)(src - 1);
-            orig_look(ctx, id, orig_input_symbol(ctx, st->cast.ids[k]),
-                      st->cast.has_final[k] ? &st->cast.final[k] : NULL, NULL);
+            if (st->looks) {
+                orig_show(ctx, id, st->looks[k]);
+            } else {
+                orig_look(ctx, id, orig_input_symbol(ctx, st->cast.ids[k]),
+                          st->cast.has_final[k] ? &st->cast.final[k] : NULL, NULL);
+            }
             terminal_set_character_visibility(&ctx->terminal, id, true);
         }
     }
@@ -166,6 +181,7 @@ static void rotozoom_destroy(Effect *self) {
     orig_cast_free(&st->cast);
     free(st->grid);
     free(st->disp);
+    free(st->looks);
     free(st);
     free(self);
 }

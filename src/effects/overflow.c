@@ -15,31 +15,32 @@
 #include "utils/graphics.h"
 #include "utils/pycompat.h"
 
+// A line of text across the screen: a look per column for the final text, a
+// glyph number per column for the copies, which change colour as they rise. 0
+// where there is no character.
 typedef struct {
-    CharId *characters;
-    size_t len;
-    size_t cap;
-    bool final_;
+    const uint32_t *cells;
+    bool shaded;
 } OverflowRow;
 
+// The rows enter one by one at the bottom and push the others up, so the rows
+// on the screen are always the last ones to have entered, whole and in order.
+// They are painted, and no character moves.
 typedef struct {
     OverflowConfig config;
-    // VecDeque<Row> pending_rows.
-    OverflowRow *pending;
-    size_t pending_len;
-    size_t pending_cap;
-    size_t pending_pos;
-    // Vec<Row> active_rows.
-    OverflowRow *active;
-    size_t active_len;
-    size_t active_cap;
-    // HashMap<CharId, Color> (dense by arena slot).
-    Color *character_final_color_map;
-    bool *character_final_color_present;
-    size_t character_final_color_len;
+    OverflowRow *rows;  // in the order they enter
+    size_t rows_len;
+    size_t entered;
+    uint32_t *cells;  // the rows'
     int64_t delay;
     Gradient overflow_gradient;
-    bool has_overflow_gradient;
+    // Per gradient colour: a look for every glyph number, and whether they are
+    // made yet.
+    VisualHandle *looks;
+    bool *shade_ready;
+    SymbolId *symbols;  // by glyph number
+    size_t glyphs;      // one more than the highest number
+    VisualHandle *painted;  // a shaded row's looks
 } Overflow;
 
 static void push_color_default(ColorList *list, const char *hex) {
@@ -93,86 +94,127 @@ void overflow_free_config(void *cfg_ptr) {
     free(cfg->final_gradient_steps.items);
 }
 
-static void row_free(OverflowRow *row) {
-    free(row->characters);
-    row->characters = NULL;
-    row->len = 0;
-    row->cap = 0;
+// One line of characters by screen column: their glyph numbers, or without
+// `numbers` the looks they wear.
+static void overflow_fill(const Terminal *t, const CharIdBucket *line, const uint32_t *numbers, uint32_t *cells) {
+    for (size_t k = 0; k < line->len; k++) {
+        const EffectCharacter *ch = &t->arena.items[line->items[k]];
+        int64_t x = ch->input_coord.column + t->canvas_column_offset;
+        if (x < t->visible_left || x > t->visible_right) continue;
+        cells[x - 1] = numbers ? numbers[ch->animation.input_symbol] : ch->animation.current_visual;
+    }
 }
 
-static void row_push(OverflowRow *row, CharId id) {
-    if (row->len == row->cap) {
-        size_t cap = row->cap ? row->cap * 2 : 8;
-        CharId *grown = realloc(row->characters, cap * sizeof(CharId));
-        if (!grown) {
-            return;
+// Numbers the glyphs of the text, from 1.
+static uint32_t *overflow_number_glyphs(Overflow *st, const Terminal *t) {
+    SymbolId highest = 0;
+    for (size_t i = 0; i < t->input_characters_len; i++) {
+        SymbolId symbol = t->arena.items[t->input_characters[i]].animation.input_symbol;
+        if (symbol > highest) highest = symbol;
+    }
+    uint32_t *numbers = calloc((size_t)highest + 1, sizeof(uint32_t));
+    st->symbols = malloc(((size_t)highest + 2) * sizeof(SymbolId));
+    if (!numbers || !st->symbols) {
+        free(numbers);
+        return NULL;
+    }
+    st->glyphs = 1;
+    for (size_t i = 0; i < t->input_characters_len; i++) {
+        SymbolId symbol = t->arena.items[t->input_characters[i]].animation.input_symbol;
+        if (!numbers[symbol]) {
+            st->symbols[st->glyphs] = symbol;
+            numbers[symbol] = (uint32_t)st->glyphs++;
         }
-        row->characters = grown;
-        row->cap = cap;
     }
-    row->characters[row->len++] = id;
+    return numbers;
 }
 
-static void pending_push(Overflow *st, OverflowRow row) {
-    if (st->pending_len == st->pending_cap) {
-        size_t cap = st->pending_cap ? st->pending_cap * 2 : 16;
-        OverflowRow *grown = realloc(st->pending, cap * sizeof(OverflowRow));
-        if (!grown) {
-            return;
-        }
-        st->pending = grown;
-        st->pending_cap = cap;
-    }
-    st->pending[st->pending_len++] = row;
-}
-
-static bool pending_is_empty(const Overflow *st) {
-    return st->pending_pos >= st->pending_len;
-}
-
-// Row.move_up.
-static void row_move_up(EngineCtx *ctx, const OverflowRow *row) {
-    for (size_t i = 0; i < row->len; i++) {
-        Motion *motion = &ctx->terminal.arena.items[row->characters[i]].motion;
-        Coord current = motion->current_coord;
-        motion_set_coordinate(motion, coord_new(current.column, current.row + 1));
-    }
-}
-
-// Row.setup.
-static void row_setup(EngineCtx *ctx, const OverflowRow *row) {
-    for (size_t i = 0; i < row->len; i++) {
-        CharId id = row->characters[i];
-        int64_t column = ctx->terminal.arena.items[id].input_coord.column;
-        motion_set_coordinate(&ctx->terminal.arena.items[id].motion, coord_new(column, 0));
-    }
-}
-
-// Row.set_color.
-static void row_set_color(EngineCtx *ctx, const OverflowRow *row, const Color *fg_color) {
-    for (size_t i = 0; i < row->len; i++) {
-        CharId id = row->characters[i];
-        EffectCharacter *ch = &ctx->terminal.arena.items[id];
-        bool uses_pre = ch->uses_input_preexisting_colors;
+// A copy that keeps its input colours has one look, without the bold of the
+// original.
+static void overflow_fill_kept(const Terminal *t, const CharIdBucket *line, uint32_t *cells) {
+    for (size_t k = 0; k < line->len; k++) {
+        const EffectCharacter *ch = &t->arena.items[line->items[k]];
+        int64_t x = ch->input_coord.column + t->canvas_column_offset;
+        if (x < t->visible_left || x > t->visible_right) continue;
         ColorPair colors;
         memset(&colors, 0, sizeof(colors));
-        colors.has_fg = true;
-        colors.fg = *fg_color;
-        animation_set_appearance(&ch->animation, uses_pre, ch->input_symbol, &colors);
+        colors.has_fg = ch->animation.has_input_fg;
+        colors.fg = ch->animation.input_fg_color;
+        colors.has_bg = ch->animation.has_input_bg;
+        colors.bg = ch->animation.input_bg_color;
+        cells[x - 1] = visual_make_appearance_symbol(ch->animation.input_symbol, &colors, false,
+                                                     ch->animation.no_color, ch->animation.use_xterm_colors);
     }
 }
 
-static void active_push(Overflow *st, OverflowRow row) {
-    if (st->active_len == st->active_cap) {
-        size_t cap = st->active_cap ? st->active_cap * 2 : 16;
-        OverflowRow *grown = realloc(st->active, cap * sizeof(OverflowRow));
-        if (!grown) {
-            return;
+// The colours of the final text, fills included.
+static void overflow_dress_final(EngineCtx *ctx, const CharIdGrouping *lines, const CoordColorMap *mapping) {
+    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
+    Color fallback;
+    color_from_hex("000000", &fallback);
+    for (size_t r = 0; r < lines->len; r++) {
+        for (size_t k = 0; k < lines->buckets[r].len; k++) {
+            EffectCharacter *ch = &ctx->terminal.arena.items[lines->buckets[r].items[k]];
+            ColorPair colors;
+            memset(&colors, 0, sizeof(colors));
+            if (dynamic) {
+                colors.has_fg = ch->animation.has_input_fg;
+                colors.fg = ch->animation.input_fg_color;
+                colors.has_bg = ch->animation.has_input_bg;
+                colors.bg = ch->animation.input_bg_color;
+            } else {
+                const Color *mapped = coordcolormap_get(mapping, ch->input_coord);
+                colors.has_fg = true;
+                colors.fg = mapped ? *mapped : fallback;
+            }
+            animation_set_appearance(&ch->animation, ch->uses_input_preexisting_colors, ch->input_symbol, &colors);
         }
-        st->active = grown;
-        st->active_cap = cap;
     }
-    st->active[st->active_len++] = row;
+}
+
+static int overflow_build_rows(Overflow *st, EngineCtx *ctx, const CharIdGrouping *text,
+                               const CharIdGrouping *final_lines) {
+    Terminal *t = &ctx->terminal;
+    size_t width = t->cache_width;
+    int64_t cycles = 0;
+    if (st->config.overflow_cycles_range.end > 0) {
+        cycles = rng_randint(&ctx->rng, st->config.overflow_cycles_range.start, st->config.overflow_cycles_range.end);
+    }
+    size_t copies = cycles > 0 ? (size_t)cycles : 0;
+    if (text->len && copies > (SIZE_MAX / sizeof(OverflowRow) - final_lines->len - 1) / text->len) return -1;
+    st->rows = malloc((copies * text->len + final_lines->len + 1) * sizeof(OverflowRow));
+    st->cells = calloc((text->len + final_lines->len) * width + 1, sizeof(uint32_t));
+    st->painted = malloc((width + 1) * sizeof(VisualHandle));
+    uint32_t *order = malloc((text->len + 1) * sizeof(uint32_t));
+    uint32_t *numbers = overflow_number_glyphs(st, t);
+    if (!st->rows || !st->cells || !st->painted || !order || !numbers) {
+        free(order);
+        free(numbers);
+        return -1;
+    }
+    bool kept = t->config.existing_color_handling == EXISTING_COLOR_ALWAYS;
+    for (size_t r = 0; r < text->len; r++) {
+        order[r] = (uint32_t)r;
+        if (kept) {
+            overflow_fill_kept(t, &text->buckets[r], st->cells + r * width);
+        } else {
+            overflow_fill(t, &text->buckets[r], numbers, st->cells + r * width);
+        }
+    }
+    for (size_t c = 0; c < copies; c++) {
+        rng_shuffle(&ctx->rng, order, text->len, sizeof(uint32_t));
+        for (size_t r = 0; r < text->len; r++) {
+            st->rows[st->rows_len++] = (OverflowRow){st->cells + order[r] * width, !kept};
+        }
+    }
+    for (size_t r = 0; r < final_lines->len; r++) {
+        uint32_t *cells = st->cells + (text->len + r) * width;
+        overflow_fill(t, &final_lines->buckets[r], NULL, cells);
+        st->rows[st->rows_len++] = (OverflowRow){cells, false};
+    }
+    free(order);
+    free(numbers);
+    return 0;
 }
 
 static int overflow_build(Effect *self, EngineCtx *ctx) {
@@ -200,126 +242,18 @@ static int overflow_build(Effect *self, EngineCtx *ctx) {
     fills_filter.inner_fill_chars = true;
     fills_filter.outer_fill_chars = true;
     fills_filter.added_chars = false;
-
-    size_t characters_len = 0;
-    CharId *characters = terminal_get_characters(&ctx->terminal, &ctx->rng, fills_filter,
-                                                 CS_TOP_TO_BOTTOM_LEFT_TO_RIGHT, &characters_len);
-    size_t arena_len = ctx->terminal.arena.len;
-    st->character_final_color_len = arena_len;
-    st->character_final_color_map = calloc(arena_len ? arena_len : 1, sizeof(Color));
-    st->character_final_color_present = calloc(arena_len ? arena_len : 1, sizeof(bool));
-    Color fallback;
-    color_from_hex("000000", &fallback);
-    for (size_t i = 0; i < characters_len; i++) {
-        CharId id = characters[i];
-        Coord coord = ctx->terminal.arena.items[id].input_coord;
-        const Color *mapped = coordcolormap_get(&final_gradient_mapping, coord);
-        if ((size_t)id < st->character_final_color_len) {
-            st->character_final_color_present[id] = true;
-            st->character_final_color_map[id] = mapped ? *mapped : fallback;
-        }
-    }
-
-    int rc = 0;
-    CharIdGrouping rows =
+    CharIdGrouping text =
         terminal_get_characters_grouped(&ctx->terminal, character_filter_default(), CG_ROW_TOP_TO_BOTTOM);
-    int64_t lower_range = cfg->overflow_cycles_range.start;
-    int64_t upper_range = cfg->overflow_cycles_range.end;
-    if (upper_range > 0) {
-        int64_t cycles = rng_randint(&ctx->rng, lower_range, upper_range);
-        for (int64_t c = 0; c < cycles && rc == 0; c++) {
-            rng_shuffle(&ctx->rng, rows.buckets, rows.len, sizeof(CharIdBucket));
-            for (size_t r = 0; r < rows.len && rc == 0; r++) {
-                CharIdBucket *row = &rows.buckets[r];
-                OverflowRow copied;
-                memset(&copied, 0, sizeof(copied));
-                copied.final_ = false;
-                for (size_t k = 0; k < row->len && rc == 0; k++) {
-                    CharId id = row->items[k];
-                    EffectCharacter *ch = &ctx->terminal.arena.items[id];
-                    // Interned: survives the arena growing under ch.
-                    const char *symbol = ch->input_symbol;
-                    Coord coord = ch->input_coord;
-                    char *fg_seq = ch->input_ansi_fg_sequence ? strdup(ch->input_ansi_fg_sequence) : NULL;
-                    bool has_fg_seq = ch->has_input_fg_seq;
-                    char *bg_seq = ch->input_ansi_bg_sequence ? strdup(ch->input_ansi_bg_sequence) : NULL;
-                    bool has_bg_seq = ch->has_input_bg_seq;
-                    bool no_color = ch->animation.no_color;
-                    bool use_xterm = ch->animation.use_xterm_colors;
-                    bool has_input_fg = ch->animation.has_input_fg;
-                    Color input_fg = ch->animation.input_fg_color;
-                    bool has_input_bg = ch->animation.has_input_bg;
-                    Color input_bg = ch->animation.input_bg_color;
+    CharIdGrouping final_lines =
+        terminal_get_characters_grouped(&ctx->terminal, fills_filter, CG_ROW_TOP_TO_BOTTOM);
+    overflow_dress_final(ctx, &final_lines, &final_gradient_mapping);
+    terminal_take_grid(&ctx->terminal);
+    int rc = overflow_build_rows(st, ctx, &text, &final_lines);
+    charidgrouping_free(&text);
+    charidgrouping_free(&final_lines);
+    coordcolormap_free(&final_gradient_mapping);
+    gradient_free(&final_gradient);
 
-                    CharId copy_id = terminal_add_character(&ctx->terminal, symbol, coord);
-                    EffectCharacter *copy = &ctx->terminal.arena.items[copy_id];
-                    copy->animation.existing_color_handling = ctx->terminal.config.existing_color_handling;
-                    copy->uses_input_preexisting_colors = true;
-                    free(copy->input_ansi_fg_sequence);
-                    copy->input_ansi_fg_sequence = fg_seq;
-                    copy->has_input_fg_seq = has_fg_seq;
-                    free(copy->input_ansi_bg_sequence);
-                    copy->input_ansi_bg_sequence = bg_seq;
-                    copy->has_input_bg_seq = has_bg_seq;
-                    copy->animation.no_color = no_color;
-                    copy->animation.use_xterm_colors = use_xterm;
-                    copy->animation.has_input_fg = has_input_fg;
-                    copy->animation.input_fg_color = input_fg;
-                    copy->animation.has_input_bg = has_input_bg;
-                    copy->animation.input_bg_color = input_bg;
-                    row_push(&copied, copy_id);
-                }
-                pending_push(st, copied);
-            }
-        }
-    }
-
-    bool dynamic = ctx->terminal.config.existing_color_handling == EXISTING_COLOR_DYNAMIC;
-    CharIdGrouping final_rows = terminal_get_characters_grouped(&ctx->terminal, fills_filter, CG_ROW_TOP_TO_BOTTOM);
-    for (size_t r = 0; r < final_rows.len; r++) {
-        CharIdBucket *row = &final_rows.buckets[r];
-        for (size_t k = 0; k < row->len; k++) {
-            CharId id = row->items[k];
-            EffectCharacter *ch = &ctx->terminal.arena.items[id];
-            // Pool symbols are interned and immutable, so the alias is safe.
-            const char *current_symbol = visual_symbol(ch->animation.current_visual);
-            char *current_symbol_copy = malloc(strlen(current_symbol) + 1);
-            strcpy(current_symbol_copy, current_symbol);
-            bool uses_pre = ch->uses_input_preexisting_colors;
-            ColorPair colors;
-            memset(&colors, 0, sizeof(colors));
-            if (dynamic) {
-                if (ch->animation.has_input_fg || ch->animation.has_input_bg) {
-                    colors.has_fg = ch->animation.has_input_fg;
-                    colors.fg = ch->animation.input_fg_color;
-                    colors.has_bg = ch->animation.has_input_bg;
-                    colors.bg = ch->animation.input_bg_color;
-                }
-                animation_set_appearance(&ch->animation, uses_pre, current_symbol_copy, &colors);
-            } else {
-                Color final_color = fallback;
-                if ((size_t)id < st->character_final_color_len &&
-                    st->character_final_color_present[id]) {
-                    final_color = st->character_final_color_map[id];
-                }
-                colors.has_fg = true;
-                colors.fg = final_color;
-                animation_set_appearance(&ch->animation, uses_pre, current_symbol_copy, &colors);
-            }
-            free(current_symbol_copy);
-        }
-        OverflowRow final_row;
-        memset(&final_row, 0, sizeof(final_row));
-        final_row.final_ = true;
-        for (size_t k = 0; k < row->len; k++) {
-            row_push(&final_row, row->items[k]);
-        }
-        pending_push(st, final_row);
-    }
-    charidgrouping_free(&rows);
-    charidgrouping_free(&final_rows);
-
-    st->delay = 0;
     int64_t divisor = (int64_t)cfg->overflow_gradient_stops.len - 1;
     if (divisor < 1) {
         divisor = 1;
@@ -328,77 +262,66 @@ static int overflow_build(Effect *self, EngineCtx *ctx) {
     if (steps < 1) {
         steps = 1;
     }
-    if (gradient_with_steps(cfg->overflow_gradient_stops.items, cfg->overflow_gradient_stops.len, steps, false,
-                            &st->overflow_gradient) != 0) {
-        rc = -1;
-    } else {
-        st->has_overflow_gradient = true;
+    if (rc != 0 || gradient_with_steps(cfg->overflow_gradient_stops.items, cfg->overflow_gradient_stops.len, steps,
+                                       false, &st->overflow_gradient) != 0) {
+        return -1;
     }
+    st->looks = calloc(st->glyphs * st->overflow_gradient.len + 1, sizeof(VisualHandle));
+    st->shade_ready = calloc(st->overflow_gradient.len + 1, sizeof(bool));
+    return st->looks && st->shade_ready ? 0 : -1;
+}
 
-    free(characters);
-    coordcolormap_free(&final_gradient_mapping);
-    gradient_free(&final_gradient);
-    return rc;
+// Every glyph's look in one colour of the overflow gradient.
+static const VisualHandle *overflow_shade(Overflow *st, const Terminal *t, size_t shade) {
+    VisualHandle *looks = st->looks + shade * st->glyphs;
+    if (!st->shade_ready[shade]) {
+        st->shade_ready[shade] = true;
+        ColorPair colors;
+        memset(&colors, 0, sizeof(colors));
+        colors.has_fg = true;
+        colors.fg = st->overflow_gradient.spectrum[shade];
+        for (size_t g = 1; g < st->glyphs; g++) {
+            looks[g] = visual_make_appearance_symbol(st->symbols[g], &colors, false, t->config.no_color,
+                                                     t->config.xterm_colors);
+        }
+    }
+    return looks;
+}
+
+static void overflow_paint(Overflow *st, Terminal *t) {
+    size_t last = st->overflow_gradient.len - 1;
+    for (int64_t y = 1; y <= t->canvas.top && (uint64_t)y <= st->entered; y++) {
+        int64_t at = y + t->canvas_row_offset;
+        if (at < t->visible_bottom || at > t->visible_top) continue;
+        const OverflowRow *row = &st->rows[st->entered - (size_t)y];
+        const VisualHandle *looks = row->cells;
+        if (row->shaded) {
+            // A row enters in the first colour and takes the one of its height
+            // from then on.
+            size_t shade = y == 1 ? 0 : (size_t)y < last ? (size_t)y : last;
+            const VisualHandle *by_glyph = overflow_shade(st, t, shade);
+            for (size_t x = 0; x < t->cache_width; x++) st->painted[x] = by_glyph[row->cells[x]];
+            looks = st->painted;
+        }
+        terminal_paint_row(t, (size_t)(at - 1), looks);
+    }
 }
 
 static const char *overflow_next_frame(Effect *self, EngineCtx *ctx) {
     Overflow *st = self->state;
-    if (!pending_is_empty(st)) {
-        if (st->delay == 0) {
-            int64_t reps = rng_randint(&ctx->rng, 1, st->config.overflow_speed);
-            for (int64_t r = 0; r < reps; r++) {
-                if (!pending_is_empty(st)) {
-                    for (size_t i = 0; i < st->active_len; i++) {
-                        OverflowRow *row = &st->active[i];
-                        row_move_up(ctx, row);
-                        if (!row->final_) {
-                            CharId head = row->characters[0];
-                            int64_t head_row =
-                                ctx->terminal.arena.items[head].motion.current_coord.row;
-                            int64_t last = (int64_t)st->overflow_gradient.len - 1;
-                            int64_t index = head_row < last ? head_row : last;
-                            if (index < 0) {
-                                index = 0;
-                            }
-                            row_set_color(ctx, row, &st->overflow_gradient.spectrum[index]);
-                        }
-                    }
-                    OverflowRow next_row = st->pending[st->pending_pos];
-                    memset(&st->pending[st->pending_pos], 0, sizeof(OverflowRow));
-                    st->pending_pos++;
-                    row_setup(ctx, &next_row);
-                    row_move_up(ctx, &next_row);
-                    if (!next_row.final_) {
-                        row_set_color(ctx, &next_row, &st->overflow_gradient.spectrum[0]);
-                    }
-                    for (size_t i = 0; i < next_row.len; i++) {
-                        terminal_set_character_visibility(&ctx->terminal, next_row.characters[i], true);
-                    }
-                    active_push(st, next_row);
-                }
-            }
-            st->delay = rng_randint(&ctx->rng, 0, 3);
-        } else {
-            st->delay -= 1;
-        }
-
-        int64_t canvas_top = ctx->terminal.canvas.top;
-        size_t out = 0;
-        for (size_t i = 0; i < st->active_len; i++) {
-            OverflowRow row = st->active[i];
-            CharId head = row.characters[0];
-            if (ctx->terminal.arena.items[head].motion.current_coord.row <= canvas_top) {
-                st->active[out++] = row;
-            } else {
-                row_free(&row);
-            }
-        }
-        st->active_len = out;
-
-        engine_update(ctx, self);
-        return engine_frame(ctx);
+    if (st->entered == st->rows_len) {
+        return NULL;
     }
-    return NULL;
+    if (st->delay == 0) {
+        int64_t scrolls = rng_randint(&ctx->rng, 1, st->config.overflow_speed);
+        size_t left = st->rows_len - st->entered;
+        st->entered += (uint64_t)scrolls < left ? (size_t)scrolls : left;
+        overflow_paint(st, &ctx->terminal);
+        st->delay = rng_randint(&ctx->rng, 0, 3);
+    } else {
+        st->delay -= 1;
+    }
+    return engine_frame(ctx);
 }
 
 static void overflow_destroy(Effect *self) {
@@ -406,19 +329,13 @@ static void overflow_destroy(Effect *self) {
     if (!st) {
         return;
     }
-    for (size_t i = 0; i < st->pending_len; i++) {
-        row_free(&st->pending[i]);
-    }
-    for (size_t i = 0; i < st->active_len; i++) {
-        row_free(&st->active[i]);
-    }
-    free(st->pending);
-    free(st->active);
-    free(st->character_final_color_map);
-    free(st->character_final_color_present);
-    if (st->has_overflow_gradient) {
-        gradient_free(&st->overflow_gradient);
-    }
+    free(st->rows);
+    free(st->cells);
+    free(st->looks);
+    free(st->shade_ready);
+    free(st->symbols);
+    free(st->painted);
+    gradient_free(&st->overflow_gradient);
     free(st);
     free(self);
 }
