@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import os
 import platform
@@ -182,6 +183,7 @@ class Counter:
     def __init__(self) -> None:
         self.libc = ctypes.CDLL(None, use_errno=True)
         self.fd = -1
+        self.gone = False  # the process had exited before the attach
 
     def attach(self, pid: int) -> bool:
         import struct
@@ -193,6 +195,7 @@ class Counter:
         buf = ctypes.create_string_buffer(bytes(attr))
         fd = self.libc.syscall(_PERF_OPEN, buf, pid, -1, -1, 0)
         if fd < 0:
+            self.gone = ctypes.get_errno() == errno.ESRCH
             return False
         self.fd = fd
         return self.libc.ioctl(fd, _PERF_EVENT_IOC_ENABLE, 0) == 0
@@ -229,7 +232,9 @@ def time_run(binary: str, effect: str, data: bytes, env: dict, runs: int) -> flo
     best = None
     with tempfile.TemporaryFile() as stdin:
         stdin.write(data)
-        for _ in range(runs):
+        missed = 0
+        done = 0
+        while done < runs:
             stdin.seek(0)
             p = subprocess.Popen(_base_args(binary, effect), stdin=stdin,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
@@ -237,6 +242,11 @@ def time_run(binary: str, effect: str, data: bytes, env: dict, runs: int) -> flo
             if not counter.attach(p.pid):
                 p.kill()
                 p.wait()
+                # On a loaded host a short effect can finish before the counter
+                # attaches. That run measured nothing, so it is run again.
+                missed += 1
+                if counter.gone and missed <= 20:
+                    continue
                 raise GateError(f"{effect}: cannot count instructions "
                                 f"(perf_event_open denied; paranoid="
                                 f"{Path('/proc/sys/kernel/perf_event_paranoid').read_text().strip()})")
@@ -256,6 +266,7 @@ def time_run(binary: str, effect: str, data: bytes, env: dict, runs: int) -> flo
             # Larger is more complete: the counter can attach a few thousand
             # instructions late, which only ever lowers a count.
             best = spent if best is None else max(best, spent)
+            done += 1
     return best / 1e6
 
 
