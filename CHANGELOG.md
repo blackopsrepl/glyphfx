@@ -10,6 +10,11 @@ All notable changes to glyphfx are documented here. This file is generated from 
 * **engine:** stream changed terminal cells and pipeline unpaced output ([ef37b4b](https://github.com/blackopsrepl/glyphfx/commit/ef37b4b5374db629a090e79e759ba0934bd1d9fd))
 
 
+### Bug Fixes
+
+* **macos:** expose the online CPU count to the output pipeline ([15a2e61](https://github.com/blackopsrepl/glyphfx/commit/15a2e61995e24553191b31a89b77b3fce60edf28))
+
+
 ### Performance
 
 * **gate:** tighten instruction limits for all 43 effects ([8ccecd3](https://github.com/blackopsrepl/glyphfx/commit/8ccecd34692b2f352062c70e45ce437b1b3585c7))
